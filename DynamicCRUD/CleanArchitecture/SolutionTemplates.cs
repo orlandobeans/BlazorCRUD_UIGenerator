@@ -31,6 +31,7 @@ public static class SolutionTemplates
         yield return ($"src/{n}.Application/Common/Exceptions/NotFoundException.cs", NotFoundException(n));
         yield return ($"src/{n}.Application/Common/Models/PagedResult.cs", PagedResult(n));
         yield return ($"src/{n}.Application/Common/Models/PagedQuery.cs", PagedQuery(n));
+        yield return ($"src/{n}.Application/Common/Models/LookupItem.cs", LookupItem(n));
 
         yield return ($"src/{n}.Infrastructure/{n}.Infrastructure.csproj", InfrastructureProject(n));
         yield return ($"src/{n}.Infrastructure/DependencyInjection.cs", InfrastructureDependencyInjection(n, dbContext));
@@ -93,8 +94,11 @@ public static class SolutionTemplates
         dotnet run --project src/{{n}}.WebApi
         ```
 
-        Then open http://localhost:5080. New tables appear in the sidebar automatically: list pages carry an `[EntityPage]`
-        attribute and API clients are registered by scanning.
+        Then open http://localhost:5080. You can also start `{{n}}.WebUI` on its own (http://localhost:5090), for example
+        together with the API as multiple startup projects in Visual Studio: in Development it calls the API at
+        `ApiBaseAddress` (`wwwroot/appsettings.Development.json`, http://localhost:5080), and the API allows localhost
+        origins in Development. Start the API with its `http` profile (not IIS Express) so it listens on that address. New tables appear in
+        the sidebar automatically: list pages carry an `[EntityPage]` attribute and API clients are registered by scanning.
 
         """;
 
@@ -108,6 +112,27 @@ public static class SolutionTemplates
 
 
         """;
+
+    /// <summary>Present in Program.cs once the API allows the WebUI project's own dev address.</summary>
+    public const string WebUiDevCorsMarker = "WebUiDev";
+
+    /// <summary>
+    /// Edits to the WebApi Program.cs that let the WebUI project call the API when it runs on its own port, as
+    /// (anchor, replacement). Development only, and only from localhost.
+    /// </summary>
+    public static IEnumerable<(string Anchor, string Replacement)> WebUiDevCorsEdits() =>
+    [
+        ("builder.Services.AddControllers();",
+         "builder.Services.AddControllers();\n" +
+         "// Lets the WebUI project call the API when it runs on its own (Development only, see below): any localhost origin.\n" +
+         "builder.Services.AddCors(options => options.AddPolicy(\"WebUiDev\", policy => policy\n" +
+         "    .SetIsOriginAllowed(origin => Uri.TryCreate(origin, UriKind.Absolute, out var uri) && uri.IsLoopback)\n" +
+         "    .AllowAnyHeader()\n" +
+         "    .AllowAnyMethod()));"),
+        ("// Serve the Blazor WebAssembly UI (the WebUI project) from this API.",
+         "if (app.Environment.IsDevelopment())\n{\n    app.UseCors(\"WebUiDev\");\n}\n\n" +
+         "// Serve the Blazor WebAssembly UI (the WebUI project) from this API."),
+    ];
 
     /// <summary>Replaces "app.MapControllers();" in the WebApi Program.cs so the API also serves the WebUI project.</summary>
     public static string WebApiUiHostingPipeline() => """
@@ -303,6 +328,14 @@ public static class SolutionTemplates
                 return new PagedResult<T>(items, pageNumber, pageSize, totalCount);
             }
         }
+
+        """;
+
+    static string LookupItem(string n) => $$"""
+        namespace {{n}}.Application.Common.Models;
+
+        /// <summary>A record's id and display name, as the lookup endpoints return them for dropdowns.</summary>
+        public sealed record LookupItem<TKey>(TKey Id, string Name);
 
         """;
 

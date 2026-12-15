@@ -75,10 +75,48 @@ namespace DynamicCRUD.Services
                     }
                     columns.Add(column);
                 }
+                sqlDR.Close();
+
+                // Single-column foreign keys: tick ForeignKey and remember the table each one refers to.
+                var references = GetForeignKeyReferences(sqlCon, tableName, schemaName);
+                foreach (var column in columns)
+                {
+                    if (column.OriginalColumnName is { } name && references.TryGetValue(name, out var referencedTable))
+                    {
+                        column.ForeignKey = true;
+                        column.ReferencedTable = referencedTable;
+                    }
+                }
             }
             //https://docs.microsoft.com/en-us/dotnet/api/microsoft.data.sqlclient.sqldatareader.getschematable?f1url=%3FappId%3DDev16IDEF1%26l%3DEN-US%26k%3Dk(Microsoft.Data.SqlClient.SqlDataReader.GetSchemaTable);k(DevLang-csharp)%26rd%3Dtrue&view=sqlclient-dotnet-standard-4.1
             return columns; //.OrderBy(o => o.ColumnName).ToList();
         }
+        /// <summary>
+        /// Column name → "schema.table" it refers to, for this table's foreign keys that have a single column.
+        /// <paramref name="tableName"/> is the bracketed name from IncludeSquareBrackets.
+        /// </summary>
+        static Dictionary<string, string> GetForeignKeyReferences(SqlConnection connection, string tableName, string schemaName)
+        {
+            var references = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                SELECT pc.name, OBJECT_SCHEMA_NAME(fk.referenced_object_id), OBJECT_NAME(fk.referenced_object_id)
+                FROM sys.foreign_keys fk
+                JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id
+                JOIN sys.columns pc ON pc.object_id = fkc.parent_object_id AND pc.column_id = fkc.parent_column_id
+                WHERE fk.parent_object_id = OBJECT_ID(@table)
+                  AND (SELECT COUNT(*) FROM sys.foreign_key_columns x WHERE x.constraint_object_id = fk.object_id) = 1
+                """;
+            var qualified = tableName.Contains('.') ? tableName : $"{schemaName}.{tableName}";
+            command.Parameters.AddWithValue("@table", qualified);
+            using var reader = command.ExecuteReader();
+            while (reader.Read())
+            {
+                references.TryAdd(reader.GetString(0), $"{reader.GetString(1)}.{reader.GetString(2)}");
+            }
+            return references;
+        }
+
         public DataTable GetData(string conStr, string tableName, int maxRows, string modelName, string? searchTerm = null, string schemaName = "dbo")
         {
             using (var sqlCon = new SqlConnection(conStr))

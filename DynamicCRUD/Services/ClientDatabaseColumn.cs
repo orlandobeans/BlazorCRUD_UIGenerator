@@ -21,5 +21,7 @@
         public bool Sort { get; set; } = false;
         public string? Label { get; set; }
         public bool ForeignKey { get; set; }= false;
+        /// <summary>For a single-column foreign key in the database: the table it refers to, as "schema.table".</summary>
+        public string? ReferencedTable { get; set; }
     }
 }

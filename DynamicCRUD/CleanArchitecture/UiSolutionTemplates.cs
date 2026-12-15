@@ -22,6 +22,9 @@ public static class UiSolutionTemplates
         yield return ($"{web}/_Imports.razor", Imports(n));
         yield return ($"{web}/App.razor", App(includeAuth));
         yield return ($"{web}/wwwroot/index.html", IndexHtml(n));
+        yield return ($"{web}/wwwroot/appsettings.json", WebUiAppSettings());
+        yield return ($"{web}/wwwroot/appsettings.Development.json", WebUiAppSettingsDevelopment());
+        yield return ($"{web}/Properties/launchSettings.json", WebUiLaunchSettings(n));
 
         yield return ($"{web}/Common/EntityPageAttribute.cs", EntityPageAttribute(n));
         yield return ($"{web}/Services/LayoutState.cs", LayoutState(n));
@@ -30,6 +33,8 @@ public static class UiSolutionTemplates
         yield return ($"{web}/ApiClients/CrudApiClient.cs", CrudApiClient(n));
         yield return ($"{web}/ApiClients/ApiException.cs", ApiException(n));
         yield return ($"{web}/ApiClients/PagedResult.cs", PagedResult(n));
+        yield return ($"{web}/ApiClients/ApiAddress.cs", ApiAddress(n));
+        yield return ($"{web}/ApiClients/Lookup.cs", Lookup(n));
 
         yield return ($"{web}/Pages/Layout/MainLayout.razor", MainLayout());
         yield return ($"{web}/Pages/Home.razor", Home(n));
@@ -47,9 +52,26 @@ public static class UiSolutionTemplates
         var web = ProjectFolder(n);
         yield return (ProjectPath(n), Project(false), Project(true));
         yield return ($"{web}/Program.cs", Program(n, false), Program(n, true));
+        // Program.cs as generated before the API address became configurable.
+        yield return ($"{web}/Program.cs", Program(n, false).Replace(ApiAddressRegistration, LegacyHttpClient), Program(n, true));
         yield return ($"{web}/App.razor", App(false), App(true));
         yield return ($"{web}/Shared/Topbar.razor", Topbar(n, false), Topbar(n, true));
+        // Topbar.razor as generated before it used the template's header markup exactly.
+        yield return ($"{web}/Shared/Topbar.razor", Topbar(n, false, legacy: true), Topbar(n, true));
     }
+
+    const string ApiAddressRegistration = """
+        // The API is on this app's own origin when the WebApi project serves it, or at ApiBaseAddress
+        // (wwwroot/appsettings.Development.json) when the WebUI project runs on its own.
+        var api = ApiAddress.From(builder.Configuration["ApiBaseAddress"], builder.HostEnvironment.BaseAddress);
+        builder.Services.AddSingleton(api);
+        builder.Services.AddScoped(_ => new HttpClient { BaseAddress = api.BaseAddress });
+        """;
+
+    const string LegacyHttpClient = """
+        // The WebApi project serves this app, so the API is on the same origin.
+        builder.Services.AddScoped(_ => new HttpClient { BaseAddress = new Uri(builder.HostEnvironment.BaseAddress) });
+        """;
 
     static string Project(bool includeAuth) => $"""
         <Project Sdk="Microsoft.NET.Sdk.BlazorWebAssembly">
@@ -89,8 +111,11 @@ public static class UiSolutionTemplates
 
         builder.Services.AddMudServices();
 
-        // The WebApi project serves this app, so the API is on the same origin.
-        builder.Services.AddScoped(_ => new HttpClient { BaseAddress = new Uri(builder.HostEnvironment.BaseAddress) });
+        // The API is on this app's own origin when the WebApi project serves it, or at ApiBaseAddress
+        // (wwwroot/appsettings.Development.json) when the WebUI project runs on its own.
+        var api = ApiAddress.From(builder.Configuration["ApiBaseAddress"], builder.HostEnvironment.BaseAddress);
+        builder.Services.AddSingleton(api);
+        builder.Services.AddScoped(_ => new HttpClient { BaseAddress = api.BaseAddress });
         builder.Services.AddApiClients();
 
         builder.Services.AddScoped<LayoutState>();
@@ -125,12 +150,17 @@ public static class UiSolutionTemplates
         builder.Services.AddScoped<AuthenticationStateProvider>(sp => sp.GetRequiredService<JwtAuthenticationStateProvider>());
         builder.Services.AddScoped<AuthTokenHandler>();
 
-        // The WebApi project serves this app, so the API is on the same origin. Requests carry the signed-in user's token.
+        // The API is on this app's own origin when the WebApi project serves it, or at ApiBaseAddress
+        // (wwwroot/appsettings.Development.json) when the WebUI project runs on its own.
+        var api = ApiAddress.From(builder.Configuration["ApiBaseAddress"], builder.HostEnvironment.BaseAddress);
+        builder.Services.AddSingleton(api);
+
+        // Requests carry the signed-in user's token.
         builder.Services.AddScoped(sp =>
         {
             var handler = sp.GetRequiredService<AuthTokenHandler>();
             handler.InnerHandler = new HttpClientHandler();
-            return new HttpClient(handler) { BaseAddress = new Uri(builder.HostEnvironment.BaseAddress) };
+            return new HttpClient(handler) { BaseAddress = api.BaseAddress };
         });
         builder.Services.AddApiClients();
 
@@ -487,6 +517,121 @@ public static class UiSolutionTemplates
 
         """;
 
+    static string Lookup(string n) => $$"""
+        using System.Net.Http.Json;
+
+        namespace {{n}}.WebUI.ApiClients;
+
+        /// <summary>A record's id and display name, from a table's lookup endpoint (api/{table}/lookup).</summary>
+        public sealed record LookupItem<TKey>(TKey Id, string Name);
+
+        /// <summary>
+        /// Calls the lookup endpoints for foreign-key dropdowns and for the names shown in lists. Errors become
+        /// <see cref="ApiException"/>.
+        /// </summary>
+        public static class LookupApi
+        {
+            /// <summary>Records whose name contains <paramref name="search"/> (the first ones when it is empty).</summary>
+            public static Task<IReadOnlyList<LookupItem<TKey>>> SearchAsync<TKey>(
+                HttpClient http, string resource, string? search, CancellationToken cancellationToken = default)
+            {
+                var query = string.IsNullOrWhiteSpace(search) ? "" : $"&search={Uri.EscapeDataString(search.Trim())}";
+                return GetAsync<TKey>(http, $"{resource}/lookup?take=20{query}", cancellationToken);
+            }
+
+            /// <summary>Names of the given records, by id. Ids that don't exist are left out.</summary>
+            public static async Task<IReadOnlyDictionary<TKey, string>> NamesAsync<TKey>(
+                HttpClient http, string resource, IEnumerable<TKey> ids, CancellationToken cancellationToken = default)
+                where TKey : notnull
+            {
+                var distinct = ids.Distinct().Take(100).ToList();
+                if (distinct.Count == 0)
+                {
+                    return new Dictionary<TKey, string>();
+                }
+
+                var query = string.Join("&", distinct.Select(id => $"ids={Uri.EscapeDataString(id.ToString()!)}"));
+                var items = await GetAsync<TKey>(http, $"{resource}/lookup?{query}", cancellationToken);
+                return items.ToDictionary(item => item.Id, item => item.Name);
+            }
+
+            static async Task<IReadOnlyList<LookupItem<TKey>>> GetAsync<TKey>(HttpClient http, string url, CancellationToken cancellationToken)
+            {
+                HttpResponseMessage response;
+                try
+                {
+                    response = await http.GetAsync(url, cancellationToken);
+                }
+                catch (HttpRequestException exception)
+                {
+                    throw new ApiException(0, "The API could not be reached.", exception.Message);
+                }
+
+                using (response)
+                {
+                    if (!response.IsSuccessStatusCode)
+                    {
+                        throw await ApiException.FromResponseAsync(response, cancellationToken);
+                    }
+                    return await response.Content.ReadFromJsonAsync<List<LookupItem<TKey>>>(cancellationToken) ?? [];
+                }
+            }
+        }
+
+        """;
+
+    static string ApiAddress(string n) => $$"""
+        namespace {{n}}.WebUI.ApiClients;
+
+        /// <summary>
+        /// Where the API is. Empty ApiBaseAddress (wwwroot/appsettings.json) means this app's own origin, which is the case when
+        /// the WebApi project serves the app. In Development it points at the WebApi project's address, so the WebUI project
+        /// can also run on its own (the API allows localhost origins in Development).
+        /// </summary>
+        public sealed record ApiAddress(Uri BaseAddress)
+        {
+            public static ApiAddress From(string? configured, string appBaseAddress) =>
+                new(new Uri(string.IsNullOrWhiteSpace(configured) ? appBaseAddress : configured.TrimEnd('/') + "/"));
+
+            /// <summary>An absolute URL on the API, for links and full-page navigation (Scalar, external sign-in).</summary>
+            public string Url(string relativePath) => new Uri(BaseAddress, relativePath).ToString();
+        }
+
+        """;
+
+    static string WebUiAppSettings() => """
+        {
+          "ApiBaseAddress": ""
+        }
+
+        """;
+
+    // The WebApi project's http profile. When the API serves the app on that address the calls stay same-origin.
+    static string WebUiAppSettingsDevelopment() => """
+        {
+          "ApiBaseAddress": "http://localhost:5080/"
+        }
+
+        """;
+
+    static string WebUiLaunchSettings(string n) => $$"""
+        {
+          "$schema": "https://json.schemastore.org/launchsettings.json",
+          "profiles": {
+            "{{n}}.WebUI": {
+              "commandName": "Project",
+              "launchBrowser": true,
+              "inspectUri": "{wsProtocol}://{url.hostname}:{url.port}/_framework/debug/ws-proxy?browser={browserInspectUri}",
+              "applicationUrl": "http://localhost:5090",
+              "environmentVariables": {
+                "ASPNETCORE_ENVIRONMENT": "Development"
+              }
+            }
+          }
+        }
+
+        """;
+
     static string PagedResult(string n) => $$"""
         namespace {{n}}.WebUI.ApiClients;
 
@@ -575,6 +720,7 @@ public static class UiSolutionTemplates
     static string Sidebar(string n) => $$"""
         @* Metronic demo1-style sidebar, as in the UI template. Styling lives in wwwroot/css/metronic.css (mt-* classes).
            Tables appear under Data automatically: their list pages carry an [EntityPage] attribute. *@
+        @inject ApiAddress Api
         @inject LayoutState Layout
         @inject NavigationManager Navigation
         @implements IDisposable
@@ -610,7 +756,7 @@ public static class UiSolutionTemplates
                     }
 
                     <div class="mt-menu-heading">System</div>
-                    <SidebarLink Href="scalar" Icon="ki-code" Target="_blank">API reference</SidebarLink>
+                    <SidebarLink Href="@Api.Url("scalar")" Icon="ki-code" Target="_blank">API reference</SidebarLink>
                 </div>
             </div>
         </nav>
@@ -644,7 +790,9 @@ public static class UiSolutionTemplates
 
         """;
 
-    static string Topbar(string n, bool includeAuth) => $$"""
+    // legacy: the header as generated before it followed the template's markup exactly; kept so that an unchanged file
+    // from then is still recognised (and upgraded) when sign-in is added.
+    static string Topbar(string n, bool includeAuth, bool legacy = false) => $$"""
         @* Metronic demo1 header, as in the UI template: page title and breadcrumb on the left, actions on the right. *@{{(includeAuth ? TopbarAuthUsings(n) : "")}}
         @inject LayoutState Layout
         @inject NavigationManager Navigation
@@ -654,7 +802,7 @@ public static class UiSolutionTemplates
             <div class="flex items-center gap-2">
                 <button type="button" class="mt-header-btn lg:hidden" title="Menu" @onclick="@(() => Layout.SetMobileSidebarOpen())">
                     <i class="ki-filled ki-menu"></i>
-                </button>
+                </button>{{(legacy ? "" : TopbarMobileLogo())}}
                 <div class="hidden lg:flex flex-col gap-0.5">
                     <span class="mt-page-title">@CurrentTitle</span>
                     <span class="mt-page-breadcrumb">
@@ -665,17 +813,11 @@ public static class UiSolutionTemplates
                 </div>
             </div>
 
-            <div class="flex items-center gap-2">
-                <MudTooltip Text="@(Layout.IsDarkMode ? "Light mode" : "Dark mode")">
-                    <MudIconButton Class="mt-header-btn" OnClick="Layout.ToggleDarkMode" aria-label="Toggle dark mode">
-                        <i class="@($"ki-filled {(Layout.IsDarkMode ? "ki-sun" : "ki-moon")}")"></i>
-                    </MudIconButton>
-                </MudTooltip>{{(includeAuth ? TopbarUserMenu() : "")}}
+        {{(legacy ? LegacyTopbarActions : TopbarActions)}}{{(includeAuth ? TopbarUserMenu() : "")}}
             </div>
         </div>
 
-        @code {
-            string CurrentTitle => EntityPages.ForPath(Navigation.ToBaseRelativePath(Navigation.Uri))?.Title ?? "Home";
+        @code {{{(legacy ? LegacyTopbarTitle : TopbarTitle)}}
 
             protected override void OnInitialized()
             {
@@ -696,6 +838,52 @@ public static class UiSolutionTemplates
 
         """;
 
+    static string TopbarMobileLogo() => """
+
+                <a href="" class="lg:hidden flex items-center">
+                    <img src="toggle-logo.png" class="h-7 w-7" alt="logo" />
+                </a>
+        """;
+
+    // The template's header buttons.
+    const string TopbarActions = """
+            <div class="flex items-center gap-1.5">
+                <button type="button" class="mt-header-btn" title="Toggle dark mode" @onclick="Layout.ToggleDarkMode">
+                    <i class="@($"ki-filled {(Layout.IsDarkMode ? "ki-sun" : "ki-moon")}")"></i>
+                </button>
+        """;
+
+    const string LegacyTopbarActions = """
+            <div class="flex items-center gap-2">
+                <MudTooltip Text="@(Layout.IsDarkMode ? "Light mode" : "Dark mode")">
+                    <MudIconButton Class="mt-header-btn" OnClick="Layout.ToggleDarkMode" aria-label="Toggle dark mode">
+                        <i class="@($"ki-filled {(Layout.IsDarkMode ? "ki-sun" : "ki-moon")}")"></i>
+                    </MudIconButton>
+                </MudTooltip>
+        """;
+
+    // As in the template: a table's title, otherwise the page's address in title case ("login" -> "Login").
+    const string TopbarTitle = """
+
+            string CurrentTitle
+            {
+                get
+                {
+                    var path = Navigation.ToBaseRelativePath(Navigation.Uri);
+                    if (EntityPages.ForPath(path) is { } page) return page.Title;
+                    var first = path.Split('?', '#')[0].Split('/', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+                    return first is null
+                        ? "Home"
+                        : System.Globalization.CultureInfo.CurrentCulture.TextInfo.ToTitleCase(Uri.UnescapeDataString(first).Replace('-', ' '));
+                }
+            }
+        """;
+
+    const string LegacyTopbarTitle = """
+
+            string CurrentTitle => EntityPages.ForPath(Navigation.ToBaseRelativePath(Navigation.Uri))?.Title ?? "Home";
+        """;
+
     static string TopbarAuthUsings(string n) => $"""
 
         @using Microsoft.AspNetCore.Components.Authorization
@@ -703,7 +891,7 @@ public static class UiSolutionTemplates
         @inject AuthService Auth
         """;
 
-    // The user menu from the UI template's header: initials avatar, name, and Sign out.
+    // The user menu from the UI template's header: initials avatar, name, and Sign Out; a Sign In button when signed out.
     static string TopbarUserMenu() => """
 
 
@@ -717,10 +905,13 @@ public static class UiSolutionTemplates
                                 </div>
                             </ActivatorContent>
                             <ChildContent>
-                                <MudMenuItem OnClick="SignOutAsync" Icon="@Icons.Material.Filled.Logout">Sign out</MudMenuItem>
+                                <MudMenuItem OnClick="SignOutAsync" Icon="@Icons.Material.Filled.Logout">Sign Out</MudMenuItem>
                             </ChildContent>
                         </MudMenu>
                     </Authorized>
+                    <NotAuthorized>
+                        <MudButton Href="login" Variant="Variant.Text" Color="Color.Primary">Sign In</MudButton>
+                    </NotAuthorized>
                 </AuthorizeView>
         """;
 

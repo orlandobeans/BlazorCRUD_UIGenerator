@@ -26,6 +26,33 @@ public sealed class EntityDefinition
     public IEnumerable<PropertyDefinition> SortProperties => Properties.Where(p => p.Sortable && !p.IsKey && p.ClrType != "byte[]");
     public IEnumerable<PropertyDefinition> ForeignKeyFilters => Properties.Where(p => p.IsForeignKey && !p.IsKey);
 
+    // Columns that name a record, in order of preference. "Title" comes after the person names on purpose: on a
+    // contact it is the job title, not what identifies the contact.
+    static readonly string[] DisplayNames =
+        ["Name", "FullName", "DisplayName", "Title", "Subject", "Code", "Email", "EmailAddress", "UserName", "Description"];
+
+    /// <summary>
+    /// What identifies a record in dropdowns and lists of other tables: FirstName + LastName, else the first column named
+    /// like a name (Name, Title, Code, Email...), else the first text column. Empty when the table has no text column;
+    /// then the key is shown.
+    /// </summary>
+    public IReadOnlyList<PropertyDefinition> DisplayProperties
+    {
+        get
+        {
+            var text = Properties.Where(p => p.IsString && !p.IsKey).ToList();
+            PropertyDefinition? Named(string name) =>
+                text.FirstOrDefault(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
+
+            if (Named("FirstName") is { } first && Named("LastName") is { } last) return [first, last];
+            foreach (var name in DisplayNames)
+            {
+                if (Named(name) is { } property) return [property];
+            }
+            return text.Count > 0 ? [text[0]] : [];
+        }
+    }
+
     /// <summary>
     /// Builds a definition from the column grid on the generator page.
     /// Returns null and an error message when the table cannot be generated.
@@ -88,6 +115,7 @@ public sealed class EntityDefinition
                 Searchable = column.Filter,
                 Sortable = column.Sort,
                 IsForeignKey = column.ForeignKey,
+                ReferencedTable = column.ForeignKey ? column.ReferencedTable : null,
             });
         }
 
@@ -133,6 +161,8 @@ public sealed class PropertyDefinition
     public bool Searchable { get; init; }
     public bool Sortable { get; init; }
     public bool IsForeignKey { get; init; }
+    /// <summary>For a foreign key read from the database: the table it refers to, as "schema.table".</summary>
+    public string? ReferencedTable { get; init; }
 
     public bool IsString => ClrType == "string";
     public bool IsReferenceType => ClrType is "string" or "byte[]";

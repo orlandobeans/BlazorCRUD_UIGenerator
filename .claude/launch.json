@@ -12,6 +12,13 @@
       "runtimeExecutable": "cmd",
       "runtimeArgs": ["/c", "cd /d C:\\Users\\orlan\\source\\CrmCleanArch && dotnet run --project src/Crm.WebApi"],
       "port": 5080
+    },
+    {
+      "name": "CrmWebUi",
+      "runtimeExecutable": "cmd",
+      "runtimeArgs": ["/c", "cd /d C:\\Users\\orlan\\source\\CrmCleanArch && dotnet run --project src/Crm.WebUI --no-build"],
+      "port": 5090,
+      "autoPort": false
     }
   ]
 }

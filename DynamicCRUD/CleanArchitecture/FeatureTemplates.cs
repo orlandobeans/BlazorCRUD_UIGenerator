@@ -18,6 +18,7 @@ public static class FeatureTemplates
         yield return ($"{features}/{e.Name}Mappings.cs", Mappings(n, e));
         yield return ($"{features}/Queries/Get{e.PluralName}Query.cs", ListQuery(n, e));
         yield return ($"{features}/Queries/Get{e.Name}ByIdQuery.cs", GetByIdQuery(n, e));
+        yield return ($"{features}/Queries/Get{e.PluralName}LookupQuery.cs", LookupQuery(n, e));
         yield return ($"{features}/Commands/Create{e.Name}Command.cs", CreateCommand(n, e));
         yield return ($"{features}/Commands/Update{e.Name}Command.cs", UpdateCommand(n, e));
         yield return ($"{features}/Commands/Delete{e.Name}Command.cs", DeleteCommand(n, e));
@@ -218,6 +219,90 @@ public static class FeatureTemplates
 
         """;
 
+    /// <summary>
+    /// Id and display name of records, for dropdowns and lists of tables that refer to this one: by search text, or for
+    /// given ids (to show the names of records already chosen).
+    /// </summary>
+    static string LookupQuery(string n, EntityDefinition e)
+    {
+        var key = e.Key;
+        var display = e.DisplayProperties;
+        string Text(PropertyDefinition p) => p.IsNullable ? $"(e.{p.Name} ?? \"\")" : $"e.{p.Name}";
+        var name = display.Count == 0 ? $"e.{key.Name}.ToString()" : string.Join(" + \" \" + ", display.Select(Text));
+        var order = display.Count == 0
+            ? $".OrderBy(e => e.{key.Name})"
+            : string.Concat(display.Select((p, i) => $".{(i == 0 ? "OrderBy" : "ThenBy")}(e => e.{p.Name})"));
+        var searchTest = display.Count == 0
+            ? null
+            : string.Join(" || ", display.Select(p =>
+                p.IsNullable ? $"(e.{p.Name} != null && e.{p.Name}.Contains(search))" : $"e.{p.Name}.Contains(search)"));
+        var searchFilter = searchTest is null
+            ? ""
+            : "\n        else if (!string.IsNullOrWhiteSpace(request.Search))" +
+              "\n        {" +
+              "\n            var search = request.Search.Trim();" +
+              $"\n            query = query.Where(e => {searchTest});" +
+              "\n        }";
+
+        return $$"""
+            {{Header}}
+            using FluentValidation;
+            using {{n}}.Application.Common.Interfaces;
+            using {{n}}.Application.Common.Models;
+            using {{n}}.Domain.Entities;
+            using MediatR;
+            using Microsoft.EntityFrameworkCore;
+
+            namespace {{n}}.Application.Features.{{e.PluralName}}.Queries;
+
+            /// <summary>
+            /// {{e.PluralName}} as id and name, for dropdowns in other tables' pages. The name is {{(display.Count == 0 ? key.Name : string.Join(" + ", display.Select(p => p.Name)))}}.
+            /// </summary>
+            public sealed record Get{{e.PluralName}}LookupQuery : IRequest<IReadOnlyList<LookupItem<{{key.ClrType}}>>>
+            {
+                /// <summary>Text to look for in the name.</summary>
+                public string? Search { get; set; }
+
+                /// <summary>Return these records (to show the names of ones already chosen). Search is ignored then.</summary>
+                public List<{{key.ClrType}}>? Ids { get; set; }
+
+                /// <summary>How many records to return when searching.</summary>
+                public int Take { get; set; } = 20;
+            }
+
+            public sealed class Get{{e.PluralName}}LookupQueryValidator : AbstractValidator<Get{{e.PluralName}}LookupQuery>
+            {
+                public Get{{e.PluralName}}LookupQueryValidator()
+                {
+                    RuleFor(x => x.Take).InclusiveBetween(1, 100);
+                    RuleFor(x => x.Ids!.Count).LessThanOrEqualTo(100).When(x => x.Ids is not null).WithName("Ids");
+                }
+            }
+
+            public sealed class Get{{e.PluralName}}LookupQueryHandler(IApplicationDbContext context)
+                : IRequestHandler<Get{{e.PluralName}}LookupQuery, IReadOnlyList<LookupItem<{{key.ClrType}}>>>
+            {
+                public async Task<IReadOnlyList<LookupItem<{{key.ClrType}}>>> Handle(Get{{e.PluralName}}LookupQuery request, CancellationToken cancellationToken)
+                {
+                    IQueryable<{{e.Name}}> query = context.Set<{{e.Name}}>().AsNoTracking();
+                    var take = request.Take;
+                    if (request.Ids is { Count: > 0 } ids)
+                    {
+                        query = query.Where(e => ids.Contains(e.{{key.Name}}));
+                        take = ids.Count;
+                    }{{searchFilter}}
+
+                    return await query
+                        {{order}}
+                        .Take(take)
+                        .Select(e => new LookupItem<{{key.ClrType}}>(e.{{key.Name}}, {{name}}))
+                        .ToListAsync(cancellationToken);
+                }
+            }
+
+            """;
+    }
+
     static string CreateCommand(string n, EntityDefinition e)
     {
         var properties = e.CreateProperties.ToList();
@@ -365,6 +450,13 @@ public static class FeatureTemplates
                 [ProducesResponseType<PagedResult<{{e.Name}}Dto>>(StatusCodes.Status200OK)]
                 [ProducesResponseType<ValidationProblemDetails>(StatusCodes.Status400BadRequest)]
                 public async Task<ActionResult<PagedResult<{{e.Name}}Dto>>> GetAll([FromQuery] Get{{e.PluralName}}Query query, CancellationToken cancellationToken)
+                    => Ok(await sender.Send(query, cancellationToken));
+
+                /// <summary>Id and name of {{e.PluralName}}, for dropdowns: ?search=text, or ?ids=1&amp;ids=2 for given records.</summary>
+                [HttpGet("lookup")]
+                [ProducesResponseType<IReadOnlyList<LookupItem<{{key.ClrType}}>>>(StatusCodes.Status200OK)]
+                [ProducesResponseType<ValidationProblemDetails>(StatusCodes.Status400BadRequest)]
+                public async Task<ActionResult<IReadOnlyList<LookupItem<{{key.ClrType}}>>>> Lookup([FromQuery] Get{{e.PluralName}}LookupQuery query, CancellationToken cancellationToken)
                     => Ok(await sender.Send(query, cancellationToken));
 
                 [HttpGet("{{route}}")]

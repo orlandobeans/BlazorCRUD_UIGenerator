@@ -210,8 +210,8 @@
                             </td>
                             <td style="text-align:center"><input type="checkbox" class="form-checkbox"
                                     @bind="@column.PrimaryKeyOverride" /></td>
-                            <td style="text-align:center"><input type="checkbox" class="form-checkbox"
-                                    @bind="@column.ForeignKey" /></td>
+                            <td style="text-align:center" title="@(column.ReferencedTable is null ? null : $"Refers to {column.ReferencedTable}")"><input type="checkbox" class="form-checkbox"
+                                    @bind="@column.ForeignKey" />@if (column.ForeignKey && column.ReferencedTable is not null) { <small class="d-block text-muted">@column.ReferencedTable</small> }</td>
                         </tr>
                     }
                 </tbody>

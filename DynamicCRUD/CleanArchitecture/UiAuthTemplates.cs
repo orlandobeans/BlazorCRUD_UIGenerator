@@ -17,7 +17,6 @@ public static class UiAuthTemplates
         yield return ($"{web}/Auth/AuthTokenHandler.cs", AuthTokenHandler(n));
 
         yield return ($"{web}/Pages/_Imports.razor", PagesImports(n));
-        yield return ($"{web}/Pages/Layout/AuthLayout.razor", AuthLayout(n));
         yield return ($"{web}/Pages/Account/Login.razor", Login());
         yield return ($"{web}/Pages/Account/Register.razor", Register());
         yield return ($"{web}/Pages/Account/ExternalLogin.razor", ExternalLogin());
@@ -67,6 +66,11 @@ public static class UiAuthTemplates
         {
             public static AuthResult Success { get; } = new(true);
         }
+
+        /// <summary>The API doesn't answer at its configured address (ApiAddress), usually because the WebApi project isn't running.</summary>
+        public sealed class ApiUnavailableException(Uri apiAddress, Exception? inner = null) : Exception(
+            $"Can't reach the API at {apiAddress}. Start the {{n}}.WebApi project (its http profile), or set ApiBaseAddress " +
+            "in wwwroot/appsettings.Development.json to where it runs.", inner);
 
         """;
 
@@ -133,7 +137,6 @@ public static class UiAuthTemplates
     static string AuthService(string n) => $$"""
         using System.Net.Http.Json;
         using {{n}}.WebUI.ApiClients;
-        using Microsoft.AspNetCore.Components;
 
         namespace {{n}}.WebUI.Auth;
 
@@ -141,16 +144,32 @@ public static class UiAuthTemplates
         /// Calls the API's /api/auth endpoints. Uses its own HttpClient without the token handler, so refreshing a token
         /// never goes through the handler that asked for it.
         /// </summary>
-        public sealed class AuthService(NavigationManager navigation, TokenStore tokens) : IDisposable
+        public sealed class AuthService(ApiAddress api, TokenStore tokens) : IDisposable
         {
             // Refresh a little before the access token expires, so a request never leaves with a token about to lapse.
             static readonly TimeSpan RefreshMargin = TimeSpan.FromSeconds(60);
 
-            readonly HttpClient _http = new() { BaseAddress = new Uri(navigation.BaseUri) };
+            readonly HttpClient _http = new() { BaseAddress = api.BaseAddress };
             readonly SemaphoreSlim _refreshLock = new(1, 1);
 
-            public async Task<AuthOptions> GetOptionsAsync() =>
-                await _http.GetFromJsonAsync<AuthOptions>("api/auth/options") ?? new AuthOptions(false, []);
+            /// <summary>What the sign-in page offers. Throws <see cref="ApiUnavailableException"/> when the API isn't there.</summary>
+            public async Task<AuthOptions> GetOptionsAsync()
+            {
+                try
+                {
+                    using var response = await _http.GetAsync("api/auth/options");
+                    // A host without the API answers with the app's index.html (or an error), not JSON.
+                    if (!response.IsSuccessStatusCode || response.Content.Headers.ContentType?.MediaType != "application/json")
+                    {
+                        throw new ApiUnavailableException(api.BaseAddress);
+                    }
+                    return await response.Content.ReadFromJsonAsync<AuthOptions>() ?? new AuthOptions(false, []);
+                }
+                catch (HttpRequestException exception)
+                {
+                    throw new ApiUnavailableException(api.BaseAddress, exception);
+                }
+            }
 
             public async Task<AuthResult> LoginAsync(LoginModel model) =>
                 await SignInAsync(await _http.PostAsJsonAsync("api/auth/login", new { model.UserName, model.Password }));
@@ -365,85 +384,66 @@ public static class UiAuthTemplates
 
         """;
 
-    static string AuthLayout(string n) => $$"""
-        @* Layout for the sign-in pages: the app's theme and logo, without the sidebar and header. *@
-        @inherits LayoutComponentBase
-        @inject LayoutState Layout
-
-        <MudThemeProvider Theme="CustomTheme.Default" IsDarkMode="Layout.IsDarkMode" />
-        <MudPopoverProvider />
-        <MudDialogProvider />
-        <MudSnackbarProvider />
-
-        <div class="bg-background" data-mode="@(Layout.IsDarkMode ? "dark" : "light")"
-             style="min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 1.5rem;">
-            <div style="width: 100%; max-width: 420px;">
-                <div style="display: flex; align-items: center; justify-content: center; gap: 0.75rem; margin-bottom: 1.5rem;">
-                    <img src="toggle-logo.png" alt="logo" style="height: 36px;" />
-                    <MudText Typo="Typo.h5" Class="font-semibold">{{n}}</MudText>
-                </div>
-                @Body
-            </div>
-        </div>
-
-        """;
-
+    // The sign-in pages look like the UI template's: a raised panel centred in the main layout, with the template's
+    // wording and provider button colours.
     static string Login() => """
         @page "/login"
-        @layout AuthLayout
         @attribute [AllowAnonymous]
+        @inject ApiAddress Api
         @inject AuthService Auth
         @inject NavigationManager Navigation
 
-        <PageTitle>Sign in</PageTitle>
+        <PageTitle>Login</PageTitle>
 
-        <MudCard Outlined="true">
-            <MudCardContent>
-                <MudText Typo="Typo.h6">Sign in</MudText>
-                <MudText Typo="Typo.body2" Class="text-muted mb-4">Use your email address or user name, and your password.</MudText>
+        <MudPaper Class="pa-4" Elevation="3" Style="max-width: 400px; margin: auto; margin-top: 50px;">
+            <MudText Typo="Typo.h5" Align="Align.Center" Class="mb-4">Login</MudText>
+
+            <EditForm Model="_model" OnValidSubmit="SubmitAsync">
+                <DataAnnotationsValidator />
+                <MudTextField @bind-Value="_model.UserName" For="@(() => _model.UserName)" Label="Username or email"
+                              Class="mb-3" Immediate="true" autocomplete="username" />
+                <MudTextField @bind-Value="_model.Password" For="@(() => _model.Password)" Label="Password" InputType="InputType.Password"
+                              Class="mb-3" Immediate="true" autocomplete="current-password" />
 
                 @if (_error is not null)
                 {
-                    <MudAlert Severity="Severity.Error" Dense="true" Class="mb-3">@_error</MudAlert>
+                    <MudText Typo="Typo.caption" Color="Color.Error">@_error</MudText>
                 }
 
-                <EditForm Model="_model" OnValidSubmit="SubmitAsync">
-                    <DataAnnotationsValidator />
-                    <MudTextField @bind-Value="_model.UserName" For="@(() => _model.UserName)" Label="Email or user name"
-                                  Variant="Variant.Outlined" Margin="Margin.Dense" Class="mb-3" autocomplete="username" />
-                    <MudTextField @bind-Value="_model.Password" For="@(() => _model.Password)" Label="Password" InputType="InputType.Password"
-                                  Variant="Variant.Outlined" Margin="Margin.Dense" Class="mb-3" autocomplete="current-password" />
-                    <MudButton ButtonType="ButtonType.Submit" Variant="Variant.Filled" Color="Color.Primary" FullWidth="true" Disabled="_busy">
-                        @if (_busy)
-                        {
-                            <MudProgressCircular Size="Size.Small" Indeterminate="true" Class="mr-2" />
-                        }
-                        Sign in
-                    </MudButton>
-                </EditForm>
-
-                @if (_options is { ExternalProviders.Count: > 0 })
-                {
-                    <MudDivider Class="my-4" />
-                    @foreach (var provider in _options.ExternalProviders)
+                <MudButton ButtonType="ButtonType.Submit" Variant="Variant.Filled" Color="Color.Primary" Disabled="_busy" FullWidth="true">
+                    @if (_busy)
                     {
-                        <MudButton Variant="Variant.Outlined" FullWidth="true" Class="mb-2" StartIcon="@ProviderIcon(provider.Name)"
-                                   OnClick="@(() => SignInWith(provider.Name))">
-                            Continue with @provider.DisplayName
-                        </MudButton>
+                        <MudProgressCircular Size="Size.Small" Indeterminate="true" Class="mr-2" />
                     }
-                }
+                    Login
+                </MudButton>
+            </EditForm>
 
-                @if (_options?.AllowRegistration == true)
+            @if (_options is { ExternalProviders.Count: > 0 })
+            {
+                <MudDivider Class="my-4" />
+                @foreach (var provider in _options.ExternalProviders)
                 {
-                    <MudText Typo="Typo.body2" Align="Align.Center" Class="mt-4">
-                        No account yet? <MudLink Href="@RegisterHref">Create one</MudLink>
-                    </MudText>
+                    <MudButton Variant="Variant.Filled" Style="@ProviderStyle(provider.Name)" OnClick="@(() => SignInWith(provider.Name))"
+                               FullWidth="true" Class="mb-2">
+                        <MudIcon Icon="@ProviderIcon(provider.Name)" Class="mr-2" />
+                        Sign in with @provider.DisplayName
+                    </MudButton>
                 }
-            </MudCardContent>
-        </MudCard>
+            }
+
+            @if (_options?.AllowRegistration == true)
+            {
+                <MudDivider Class="my-4" />
+                <MudText Typo="Typo.body2" Align="Align.Center">
+                    Don't have an account?
+                    <MudLink Href="@RegisterHref">Register here</MudLink>
+                </MudText>
+            }
+        </MudPaper>
 
         @code {
+            [CascadingParameter] Task<AuthenticationState>? AuthenticationState { get; set; }
             [SupplyParameterFromQuery] public string? ReturnUrl { get; set; }
             [SupplyParameterFromQuery] public string? Error { get; set; }
 
@@ -456,14 +456,21 @@ public static class UiAuthTemplates
 
             protected override async Task OnInitializedAsync()
             {
+                // Already signed in: nothing to do here.
+                if (AuthenticationState is not null && (await AuthenticationState).User.Identity?.IsAuthenticated == true)
+                {
+                    Navigation.NavigateTo(AuthService.SafeReturnUrl(ReturnUrl), replace: true);
+                    return;
+                }
+
                 _error = Error;
                 try
                 {
                     _options = await Auth.GetOptionsAsync();
                 }
-                catch (HttpRequestException)
+                catch (ApiUnavailableException exception)
                 {
-                    // Without the options the page still offers email and password sign-in.
+                    _error = exception.Message;
                 }
             }
 
@@ -484,9 +491,10 @@ public static class UiAuthTemplates
                 }
             }
 
-            // External sign-in leaves the app (to Google or Microsoft), so it is a full page load, not Blazor navigation.
-            void SignInWith(string provider) => Navigation.NavigateTo(
-                $"api/auth/external/{Uri.EscapeDataString(provider)}?returnUrl={Uri.EscapeDataString(AuthService.SafeReturnUrl(ReturnUrl))}",
+            // External sign-in leaves the app (to Google or Microsoft), so it is a full page load on the API, not Blazor navigation.
+            // It finishes on the API's own address, which also serves this app.
+            void SignInWith(string provider) => Navigation.NavigateTo(Api.Url(
+                $"api/auth/external/{Uri.EscapeDataString(provider)}?returnUrl={Uri.EscapeDataString(AuthService.SafeReturnUrl(ReturnUrl))}"),
                 forceLoad: true);
 
             static string ProviderIcon(string provider) => provider switch
@@ -495,53 +503,57 @@ public static class UiAuthTemplates
                 "Microsoft" => Icons.Custom.Brands.Microsoft,
                 _ => Icons.Material.Filled.Login,
             };
+
+            // The providers' brand colours, as on the template's sign-in page.
+            static string ProviderStyle(string provider) => provider switch
+            {
+                "Google" => "background-color: #4285F4; color: white;",
+                "Microsoft" => "background-color: #0078D4; color: white;",
+                _ => "",
+            };
         }
 
         """;
 
     static string Register() => """
         @page "/register"
-        @layout AuthLayout
         @attribute [AllowAnonymous]
         @inject AuthService Auth
         @inject NavigationManager Navigation
 
-        <PageTitle>Create account</PageTitle>
+        <PageTitle>Register</PageTitle>
 
-        <MudCard Outlined="true">
-            <MudCardContent>
-                <MudText Typo="Typo.h6">Create account</MudText>
-                <MudText Typo="Typo.body2" Class="text-muted mb-4">You are signed in as soon as the account is created.</MudText>
+        <MudPaper Class="pa-4" Elevation="3" Style="max-width: 450px; margin: auto; margin-top: 50px;">
+            <MudText Typo="Typo.h5" Align="Align.Center" Class="mb-4">Register</MudText>
+
+            <EditForm Model="_model" OnValidSubmit="SubmitAsync">
+                <DataAnnotationsValidator />
+                <MudTextField @bind-Value="_model.Email" For="@(() => _model.Email)" Label="Email" InputType="InputType.Email"
+                              Variant="Variant.Outlined" Class="mb-2" autocomplete="username" />
+                <MudTextField @bind-Value="_model.Password" For="@(() => _model.Password)" Label="Password" InputType="InputType.Password"
+                              Variant="Variant.Outlined" Class="mb-2" autocomplete="new-password" />
+                <MudTextField @bind-Value="_model.ConfirmPassword" For="@(() => _model.ConfirmPassword)" Label="Confirm Password"
+                              InputType="InputType.Password" Variant="Variant.Outlined" Class="mb-3" autocomplete="new-password" />
 
                 @if (_error is not null)
                 {
-                    <MudAlert Severity="Severity.Error" Dense="true" Class="mb-3">@_error</MudAlert>
+                    <MudAlert Severity="Severity.Error" Class="mb-3">@_error</MudAlert>
                 }
 
-                <EditForm Model="_model" OnValidSubmit="SubmitAsync">
-                    <DataAnnotationsValidator />
-                    <MudTextField @bind-Value="_model.Email" For="@(() => _model.Email)" Label="Email" InputType="InputType.Email"
-                                  Variant="Variant.Outlined" Margin="Margin.Dense" Class="mb-3" autocomplete="username" />
-                    <MudTextField @bind-Value="_model.Password" For="@(() => _model.Password)" Label="Password" InputType="InputType.Password"
-                                  Variant="Variant.Outlined" Margin="Margin.Dense" Class="mb-3" autocomplete="new-password"
-                                  HelperText="At least 6 characters, with an upper-case letter, a lower-case letter, a digit and a symbol." />
-                    <MudTextField @bind-Value="_model.ConfirmPassword" For="@(() => _model.ConfirmPassword)" Label="Confirm password"
-                                  InputType="InputType.Password" Variant="Variant.Outlined" Margin="Margin.Dense" Class="mb-3"
-                                  autocomplete="new-password" />
-                    <MudButton ButtonType="ButtonType.Submit" Variant="Variant.Filled" Color="Color.Primary" FullWidth="true" Disabled="_busy">
-                        @if (_busy)
-                        {
-                            <MudProgressCircular Size="Size.Small" Indeterminate="true" Class="mr-2" />
-                        }
-                        Create account
-                    </MudButton>
-                </EditForm>
+                <MudButton ButtonType="ButtonType.Submit" Variant="Variant.Filled" Color="Color.Primary" Disabled="_busy" FullWidth="true" Class="mb-3">
+                    @if (_busy)
+                    {
+                        <MudProgressCircular Size="Size.Small" Indeterminate="true" Class="mr-2" />
+                    }
+                    Register
+                </MudButton>
 
-                <MudText Typo="Typo.body2" Align="Align.Center" Class="mt-4">
-                    Already have an account? <MudLink Href="@LoginHref">Sign in</MudLink>
+                <MudText Typo="Typo.body2" Align="Align.Center">
+                    Already have an account?
+                    <MudLink Href="@LoginHref">Login here</MudLink>
                 </MudText>
-            </MudCardContent>
-        </MudCard>
+            </EditForm>
+        </MudPaper>
 
         @code {
             [SupplyParameterFromQuery] public string? ReturnUrl { get; set; }
@@ -574,29 +586,27 @@ public static class UiAuthTemplates
 
     static string ExternalLogin() => """
         @page "/login/external"
-        @layout AuthLayout
         @attribute [AllowAnonymous]
         @inject AuthService Auth
         @inject NavigationManager Navigation
 
-        <PageTitle>Signing in</PageTitle>
+        <PageTitle>Login</PageTitle>
 
-        <MudCard Outlined="true">
-            <MudCardContent>
-                @if (_error is null)
-                {
-                    <div class="d-flex align-center gap-3">
-                        <MudProgressCircular Size="Size.Small" Indeterminate="true" />
-                        <MudText>Signing you in...</MudText>
-                    </div>
-                }
-                else
-                {
-                    <MudAlert Severity="Severity.Error" Dense="true" Class="mb-3">@_error</MudAlert>
-                    <MudButton Href="login" Variant="Variant.Text" Color="Color.Primary">Back to sign in</MudButton>
-                }
-            </MudCardContent>
-        </MudCard>
+        <MudPaper Class="pa-4" Elevation="3" Style="max-width: 400px; margin: auto; margin-top: 50px;">
+            <MudText Typo="Typo.h5" Align="Align.Center" Class="mb-4">Login</MudText>
+            @if (_error is null)
+            {
+                <div class="d-flex align-center justify-center gap-3">
+                    <MudProgressCircular Size="Size.Small" Indeterminate="true" />
+                    <MudText>Signing you in...</MudText>
+                </div>
+            }
+            else
+            {
+                <MudAlert Severity="Severity.Error" Class="mb-3">@_error</MudAlert>
+                <MudButton Href="login" Variant="Variant.Text" Color="Color.Default" FullWidth="true">Back to login</MudButton>
+            }
+        </MudPaper>
 
         @code {
             [SupplyParameterFromQuery] public string? ReturnUrl { get; set; }

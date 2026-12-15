@@ -46,10 +46,96 @@ public static partial class CleanArchitectureGenerator
             .Where(p => File.Exists(Path.Combine(rootFolder, p)))
             .ToList();
 
-    static IEnumerable<(string Path, string Content)> FeatureFiles(string solutionName, EntityDefinition entity, bool includeUi) =>
+    static IEnumerable<(string Path, string Content)> FeatureFiles(
+        string solutionName, EntityDefinition entity, bool includeUi, IReadOnlyList<ForeignKeyLookup>? lookups = null) =>
         includeUi
-            ? FeatureTemplates.All(solutionName, entity).Concat(UiFeatureTemplates.All(solutionName, entity))
+            ? FeatureTemplates.All(solutionName, entity).Concat(UiFeatureTemplates.All(solutionName, entity, lookups ?? []))
             : FeatureTemplates.All(solutionName, entity);
+
+    /// <summary>
+    /// For each foreign key read from the database, finds the generated table it refers to (by the ToTable call in its
+    /// EF configuration), so the UI can offer a dropdown. A key whose table isn't generated yet keeps a plain input,
+    /// and a note says what to do.
+    /// </summary>
+    static List<ForeignKeyLookup> ResolveLookups(string rootFolder, string solutionName, EntityDefinition entity, List<string> notes)
+    {
+        var lookups = new List<ForeignKeyLookup>();
+        var configurations = Path.Combine(rootFolder, "src", $"{solutionName}.Infrastructure", "Persistence", "Configurations");
+        foreach (var property in entity.ForeignKeyFilters.Where(p => p.ReferencedTable is not null))
+        {
+            var (schema, table) = SplitTableName(property.ReferencedTable!);
+            string? name = null, plural = null;
+            if (string.Equals(schema, entity.Schema, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(table, entity.TableName, StringComparison.OrdinalIgnoreCase))
+            {
+                (name, plural) = (entity.Name, entity.PluralName); // refers to its own table, e.g. ParentId
+            }
+            else if (FindGeneratedEntity(configurations, schema, table) is { } found
+                     && FindPluralName(rootFolder, solutionName, found) is { } foundPlural)
+            {
+                (name, plural) = (found, foundPlural);
+                var controller = Path.Combine(rootFolder, "src", $"{solutionName}.WebApi", "Controllers", $"{foundPlural}Controller.cs");
+                if (!File.Exists(controller) || !File.ReadAllText(controller).Contains("[HttpGet(\"lookup\")]", StringComparison.Ordinal))
+                {
+                    notes.Add($"{property.Name} has a dropdown of {found} records. Regenerate {found} too: its API needs the " +
+                        "lookup endpoint that this version of the generator adds.");
+                }
+            }
+
+            if (name is null || plural is null)
+            {
+                notes.Add($"{property.Name} refers to {property.ReferencedTable}, which isn't generated yet, so it is a plain input. " +
+                    $"Generate that table, then regenerate {entity.Name}, to get a dropdown.");
+                continue;
+            }
+            lookups.Add(new ForeignKeyLookup(property, name, $"api/{plural.ToLowerInvariant()}", LookupLabel(property.Label)));
+        }
+        return lookups;
+    }
+
+    static (string Schema, string Table) SplitTableName(string qualified)
+    {
+        var dot = qualified.IndexOf('.');
+        return dot < 0 ? ("dbo", qualified) : (qualified[..dot], qualified[(dot + 1)..]);
+    }
+
+    /// <summary>The entity whose EF configuration maps to the table, e.g. "Account" for ToTable("Account", "dbo").</summary>
+    static string? FindGeneratedEntity(string configurationsFolder, string schema, string table)
+    {
+        if (!Directory.Exists(configurationsFolder)) return null;
+        foreach (var file in Directory.EnumerateFiles(configurationsFolder, "*Configuration.cs"))
+        {
+            var text = File.ReadAllText(file);
+            var toTable = Regex.Match(text, "builder\\.ToTable\\(\"(?<table>(?:[^\"\\\\]|\\\\.)*)\", \"(?<schema>(?:[^\"\\\\]|\\\\.)*)\"\\)");
+            if (!toTable.Success
+                || !string.Equals(Regex.Unescape(toTable.Groups["table"].Value), table, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(Regex.Unescape(toTable.Groups["schema"].Value), schema, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            var entity = Regex.Match(text, @"IEntityTypeConfiguration<(?<name>\w+)>");
+            if (entity.Success) return entity.Groups["name"].Value;
+        }
+        return null;
+    }
+
+    /// <summary>The feature folder holding {Entity}Dto.cs, which is named after the plural, e.g. "Accounts".</summary>
+    static string? FindPluralName(string rootFolder, string solutionName, string entityName)
+    {
+        var features = Path.Combine(rootFolder, "src", $"{solutionName}.Application", "Features");
+        if (!Directory.Exists(features)) return null;
+        return Directory.EnumerateDirectories(features)
+            .FirstOrDefault(d => File.Exists(Path.Combine(d, $"{entityName}Dto.cs"))) is { } folder
+            ? Path.GetFileName(folder)
+            : null;
+    }
+
+    /// <summary>"Account Id" → "Account": the dropdown picks an account, not an id.</summary>
+    static string LookupLabel(string label)
+    {
+        var trimmed = Regex.Replace(label, @"\s*\bI[Dd]$", "").Trim();
+        return trimmed.Length == 0 ? label : trimmed;
+    }
 
     /// <param name="uiTemplateFolder">
     /// Required when <paramref name="includeUi"/> is true: the UI template (for example C:\source\BlazorBlueprint) whose
@@ -187,7 +273,8 @@ public static partial class CleanArchitectureGenerator
             }
         }
 
-        foreach (var (path, content) in FeatureFiles(solutionName, entity, includeUi))
+        var lookups = includeUi ? ResolveLookups(rootFolder, solutionName, entity, notes) : [];
+        foreach (var (path, content) in FeatureFiles(solutionName, entity, includeUi, lookups))
         {
             var fullPath = Path.Combine(rootFolder, path);
             (File.Exists(fullPath) ? overwritten : created).Add(path);
@@ -256,6 +343,34 @@ public static partial class CleanArchitectureGenerator
             }
         }
 
+        // Once: let the WebUI project call the API from its own dev port.
+        program = File.ReadAllText(programFile);
+        if (!program.Contains(SolutionTemplates.WebUiDevCorsMarker, StringComparison.Ordinal))
+        {
+            var edited = program;
+            foreach (var (anchor, replacement) in SolutionTemplates.WebUiDevCorsEdits())
+            {
+                var at = edited.IndexOf(anchor, StringComparison.Ordinal);
+                if (at < 0)
+                {
+                    edited = null;
+                    break;
+                }
+                edited = edited.Remove(at, anchor.Length).Insert(at, replacement);
+            }
+
+            if (edited is null)
+            {
+                warnings.Add($"{programPath}: to run {solutionName}.WebUI on its own, add a CORS policy for localhost origins " +
+                    "(builder.Services.AddCors) and app.UseCors in Development.");
+            }
+            else
+            {
+                File.WriteAllText(programFile, edited.ReplaceLineEndings());
+                if (!changed.Contains(programPath)) changed.Add(programPath);
+            }
+        }
+
         return changed;
     }
 
@@ -315,14 +430,19 @@ public static partial class CleanArchitectureGenerator
     static IEnumerable<string> AddAuthToExistingUi(string rootFolder, string solutionName, List<string> warnings)
     {
         var changed = new List<string>();
-        foreach (var (path, withoutAuth, withAuth) in UiSolutionTemplates.AuthVariants(solutionName))
+        // A file can have several earlier no-auth versions (templates change over time); any of them is upgraded.
+        foreach (var variants in UiSolutionTemplates.AuthVariants(solutionName).GroupBy(v => v.Path))
         {
+            var path = variants.Key;
+            var withAuth = variants.First().WithAuth;
             var fullPath = Path.Combine(rootFolder, path);
             if (!File.Exists(fullPath)) continue;
 
             var current = File.ReadAllText(fullPath).ReplaceLineEndings("\n");
-            if (current == withAuth.ReplaceLineEndings("\n")) continue;
-            if (current == withoutAuth.ReplaceLineEndings("\n"))
+            // Already has sign-in, possibly from an earlier version of the templates: every sign-in variant mentions
+            // Authorization and none of the variants without it does.
+            if (current == withAuth.ReplaceLineEndings("\n") || current.Contains("Authorization", StringComparison.Ordinal)) continue;
+            if (variants.Any(v => current == v.WithoutAuth.ReplaceLineEndings("\n")))
             {
                 Write(fullPath, withAuth);
                 changed.Add(path);

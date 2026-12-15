@@ -155,7 +155,7 @@ public sealed class CleanArchitectureGeneratorTests : IDisposable
         CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", Contact(), null);
 
         var existing = CleanArchitectureGenerator.ExistingFeatureFiles("Crm", _root, Contact());
-        Assert.Equal(10, existing.Count);
+        Assert.Equal(11, existing.Count);
         Assert.DoesNotContain("src/Crm.WebApi/Program.cs", existing);
     }
 
@@ -254,7 +254,7 @@ public sealed class CleanArchitectureGeneratorTests : IDisposable
         var program = Read("src/Crm.WebApi/Program.cs");
         Assert.Contains("app.UseBlazorFrameworkFiles();", program);
         Assert.Contains("app.MapFallbackToFile(\"index.html\");", program);
-        Assert.Equal(14, CleanArchitectureGenerator.ExistingFeatureFiles("Crm", _root, Contact(), includeUi: true).Count);
+        Assert.Equal(15, CleanArchitectureGenerator.ExistingFeatureFiles("Crm", _root, Contact(), includeUi: true).Count);
     }
 
     [Fact]
@@ -276,6 +276,94 @@ public sealed class CleanArchitectureGeneratorTests : IDisposable
         Assert.Equal(1, Read("src/Crm.WebApi/Program.cs").Split("UseBlazorFrameworkFiles").Length - 1);
         Assert.Equal(1, Read("src/Crm.WebApi/Crm.WebApi.csproj").Split("WebAssembly.Server").Length - 1);
         Assert.Equal(1, Read("README.md").Split("## Blazor UI").Length - 1);
+    }
+
+    [Fact]
+    public void Generate_WithUi_WebUiCanRunOnItsOwn()
+    {
+        var result = GenerateWithUi();
+
+        Assert.Contains("src/Crm.WebUI/ApiClients/ApiAddress.cs", result.Created);
+        Assert.Contains("\"ApiBaseAddress\": \"\"", Read("src/Crm.WebUI/wwwroot/appsettings.json"));
+        Assert.Contains("\"ApiBaseAddress\": \"http://localhost:5080/\"", Read("src/Crm.WebUI/wwwroot/appsettings.Development.json"));
+        Assert.Contains("http://localhost:5090", Read("src/Crm.WebUI/Properties/launchSettings.json"));
+        Assert.Contains("ApiAddress.From(builder.Configuration[\"ApiBaseAddress\"]", Read("src/Crm.WebUI/Program.cs"));
+        Assert.Contains("@Api.Url(\"scalar\")", Read("src/Crm.WebUI/Shared/Sidebar.razor"));
+
+        var program = Read("src/Crm.WebApi/Program.cs");
+        Assert.Equal(1, Count(program, "builder.Services.AddCors("));
+        Assert.Equal(1, Count(program, "app.UseCors(\"WebUiDev\");"));
+        Assert.True(program.IndexOf("app.UseCors(") < program.IndexOf("app.UseBlazorFrameworkFiles();"));
+
+        GenerateWithUi();
+        Assert.Equal(1, Count(Read("src/Crm.WebApi/Program.cs"), "app.UseCors("));
+    }
+
+    [Fact]
+    public void Generate_WithAuth_UpgradesProgramGeneratedBeforeApiAddress()
+    {
+        GenerateWithUi();
+        var program = Path.Combine(_root, "src/Crm.WebUI/Program.cs");
+        var legacy = File.ReadAllText(program).ReplaceLineEndings("\n").Replace(
+            "// The API is on this app's own origin when the WebApi project serves it, or at ApiBaseAddress\n" +
+            "// (wwwroot/appsettings.Development.json) when the WebUI project runs on its own.\n" +
+            "var api = ApiAddress.From(builder.Configuration[\"ApiBaseAddress\"], builder.HostEnvironment.BaseAddress);\n" +
+            "builder.Services.AddSingleton(api);\n" +
+            "builder.Services.AddScoped(_ => new HttpClient { BaseAddress = api.BaseAddress });",
+            "// The WebApi project serves this app, so the API is on the same origin.\n" +
+            "builder.Services.AddScoped(_ => new HttpClient { BaseAddress = new Uri(builder.HostEnvironment.BaseAddress) });");
+        Assert.DoesNotContain("ApiAddress", legacy);
+        File.WriteAllText(program, legacy);
+
+        // The header as generated before it used the UI template's markup exactly.
+        var topbar = Path.Combine(_root, "src/Crm.WebUI/Shared/Topbar.razor");
+        var legacyTopbar = File.ReadAllText(topbar).ReplaceLineEndings("\n")
+            .Replace("\n        <a href=\"\" class=\"lg:hidden flex items-center\">\n            <img src=\"toggle-logo.png\" class=\"h-7 w-7\" alt=\"logo\" />\n        </a>", "")
+            .Replace(
+                "    <div class=\"flex items-center gap-1.5\">\n" +
+                "        <button type=\"button\" class=\"mt-header-btn\" title=\"Toggle dark mode\" @onclick=\"Layout.ToggleDarkMode\">\n" +
+                "            <i class=\"@($\"ki-filled {(Layout.IsDarkMode ? \"ki-sun\" : \"ki-moon\")}\")\"></i>\n" +
+                "        </button>",
+                "    <div class=\"flex items-center gap-2\">\n" +
+                "        <MudTooltip Text=\"@(Layout.IsDarkMode ? \"Light mode\" : \"Dark mode\")\">\n" +
+                "            <MudIconButton Class=\"mt-header-btn\" OnClick=\"Layout.ToggleDarkMode\" aria-label=\"Toggle dark mode\">\n" +
+                "                <i class=\"@($\"ki-filled {(Layout.IsDarkMode ? \"ki-sun\" : \"ki-moon\")}\")\"></i>\n" +
+                "            </MudIconButton>\n" +
+                "        </MudTooltip>");
+        var titleStart = legacyTopbar.IndexOf("    string CurrentTitle\n", StringComparison.Ordinal);
+        var titleEnd = legacyTopbar.IndexOf("\n    protected override void OnInitialized()", StringComparison.Ordinal);
+        legacyTopbar = legacyTopbar[..titleStart] +
+            "    string CurrentTitle => EntityPages.ForPath(Navigation.ToBaseRelativePath(Navigation.Uri))?.Title ?? \"Home\";\n" +
+            legacyTopbar[titleEnd..];
+        Assert.Contains("MudTooltip", legacyTopbar);
+        File.WriteAllText(topbar, legacyTopbar);
+
+        var result = GenerateWithUiAndAuth();
+
+        Assert.Contains("src/Crm.WebUI/Program.cs", result.Overwritten);
+        Assert.Contains("src/Crm.WebUI/Shared/Topbar.razor", result.Overwritten);
+        Assert.Empty(result.Warnings);
+        Assert.Contains("AuthTokenHandler", File.ReadAllText(program));
+        Assert.Contains("Sign In", File.ReadAllText(topbar));
+    }
+
+    [Fact]
+    public void Generate_WithAuth_SignInPagesUseTheTemplatesLook()
+    {
+        GenerateWithUiAndAuth();
+
+        var login = Read("src/Crm.WebUI/Pages/Account/Login.razor");
+        Assert.DoesNotContain("@layout", login);
+        Assert.Contains("<MudPaper Class=\"pa-4\" Elevation=\"3\" Style=\"max-width: 400px; margin: auto; margin-top: 50px;\">", login);
+        Assert.Contains("Register here", login);
+        Assert.Contains("#4285F4", login);
+        Assert.Contains("max-width: 450px", Read("src/Crm.WebUI/Pages/Account/Register.razor"));
+        Assert.False(File.Exists(Path.Combine(_root, "src/Crm.WebUI/Pages/Layout/AuthLayout.razor")));
+
+        var topbar = Read("src/Crm.WebUI/Shared/Topbar.razor");
+        Assert.Contains("<NotAuthorized>", topbar);
+        Assert.Contains("TextInfo.ToTitleCase", topbar);
+        Assert.DoesNotContain("MudTooltip", topbar);
     }
 
     [Fact]
@@ -439,6 +527,112 @@ public sealed class CleanArchitectureGeneratorTests : IDisposable
         Assert.Equal("mine", secrets["Jwt"]!["Key"]!.GetValue<string>());
         Assert.False(secrets.ContainsKey("Jwt:Key"));
         Assert.True(secrets.ContainsKey("Accounts:AdminPassword"));
+    }
+
+    private static ClientDatabaseColumn References(ClientDatabaseColumn column, string table)
+    {
+        column.ForeignKey = true;
+        column.ReferencedTable = table;
+        return column;
+    }
+
+    private static EntityDefinition Entity(string name, string plural, string table, List<ClientDatabaseColumn> columns)
+    {
+        var entity = EntityDefinition.FromColumns(columns, name, plural, table, "dbo", out var error);
+        Assert.Null(error);
+        return entity!;
+    }
+
+    private static EntityDefinition Account() => Entity("Account", "Accounts", "dbo.Account",
+    [
+        Column("Id", "int", required: true, key: true, identity: true),
+        Column("Name", "nvarchar", 100, required: true, filter: true),
+    ]);
+
+    // A person: Title is a job title, so the name shown elsewhere is FirstName + LastName.
+    private static EntityDefinition Person() => Entity("Person", "People", "dbo.Person",
+    [
+        Column("Id", "int", required: true, key: true, identity: true),
+        Column("Title", "nvarchar", 50),
+        Column("FirstName", "nvarchar", 50, required: true, filter: true),
+        Column("LastName", "nvarchar", 50, filter: true),
+        References(Column("AccountId", "int", required: true), "dbo.Account"),
+        References(Column("BackupAccountId", "int"), "dbo.Account"),
+        References(Column("OwnerId", "int"), "dbo.User"),
+        References(Column("ManagerId", "int"), "dbo.Person"),
+    ]);
+
+    private GenerationResult GenerateWithUi(EntityDefinition entity) =>
+        CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", entity, null, includeUi: true, uiTemplateFolder: CreateUiTemplate());
+
+    [Fact]
+    public void Generate_LookupEndpoint_UsesTheRecordsName()
+    {
+        CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", Person(), null);
+
+        var query = Read("src/Crm.Application/Features/People/Queries/GetPeopleLookupQuery.cs");
+        Assert.Contains("e.FirstName + \" \" + (e.LastName ?? \"\")", query);
+        Assert.Contains("query.Where(e => e.FirstName.Contains(search) || (e.LastName != null && e.LastName.Contains(search)))", query);
+        Assert.Contains("query = query.Where(e => ids.Contains(e.Id));", query);
+        Assert.DoesNotContain("e.Title", query);
+        Assert.Contains("[HttpGet(\"lookup\")]", Read("src/Crm.WebApi/Controllers/PeopleController.cs"));
+        Assert.Contains("public sealed record LookupItem<TKey>(TKey Id, string Name);", Read("src/Crm.Application/Common/Models/LookupItem.cs"));
+    }
+
+    [Fact]
+    public void Generate_ForeignKeys_GetDropdownsWhenTheirTableIsGenerated()
+    {
+        GenerateWithUi(Account());
+        var result = GenerateWithUi(Person());
+
+        var dialog = Read("src/Crm.WebUI/Pages/People/PersonDialog.razor");
+        Assert.Contains("<MudAutocomplete T=\"LookupItem<int>\" @bind-Value=\"_accountId\" Label=\"Account\"", dialog);
+        Assert.Contains("SearchLookupAsync<int>(\"api/accounts\", text, token)", dialog);
+        Assert.Contains("Required=\"true\" RequiredError=\"Account is required.\"", dialog);
+        Assert.Contains("_model.AccountId = _accountId!.Id;", dialog);
+        Assert.Contains("_model.BackupAccountId = _backupAccountId?.Id;", dialog);
+        Assert.Contains("SearchLookupAsync<int>(\"api/people\", text, token)", dialog); // ManagerId refers to its own table
+        Assert.Contains("<MudNumericField T=\"int?\" @bind-Value=\"_model.OwnerId\"", dialog); // dbo.User isn't generated
+
+        var list = Read("src/Crm.WebUI/Pages/People/Index.razor");
+        Assert.Contains("_accountIdNames = await LookupApi.NamesAsync(Http, \"api/accounts\"", list);
+        Assert.Contains("_accountIdNames.GetValueOrDefault(context.AccountId, context.AccountId.ToString()!)", list);
+        Assert.Contains("<MudTh>Account</MudTh>", list);
+
+        Assert.Contains(result.Notes!, note => note.Contains("OwnerId refers to dbo.User"));
+        Assert.DoesNotContain(result.Notes!, note => note.Contains("Regenerate Account"));
+        Assert.Contains("public static class LookupApi", Read("src/Crm.WebUI/ApiClients/Lookup.cs"));
+    }
+
+    [Fact]
+    public void Generate_ListPage_ShowsForeignKeyNamesEvenWhenColumnsAreFull()
+    {
+        GenerateWithUi(Account());
+        List<ClientDatabaseColumn> columns = [Column("Id", "int", required: true, key: true, identity: true)];
+        columns.AddRange(Enumerable.Range(1, 6).Select(i => Column($"Text{i}", "nvarchar", 50, filter: true)));
+        columns.Add(References(Column("AccountId", "int", filter: true), "dbo.Account")); // picked, but 7th of 9
+        columns.AddRange(Enumerable.Range(7, 2).Select(i => Column($"Text{i}", "nvarchar", 50, filter: true)));
+        columns.Add(References(Column("OtherAccountId", "int"), "dbo.Account")); // not picked at all
+
+        GenerateWithUi(Entity("Deal", "Deals", "dbo.Deal", columns));
+
+        var list = Read("src/Crm.WebUI/Pages/Deals/Index.razor");
+        Assert.Contains("<MudTh>Account</MudTh>", list);
+        Assert.Contains("<MudTh>Other Account</MudTh>", list);
+        Assert.Equal(8, System.Text.RegularExpressions.Regex.Matches(list, "<MudTd DataLabel=").Count);
+    }
+
+    [Fact]
+    public void Generate_ForeignKeyToTableWithoutLookupEndpoint_SaysToRegenerateIt()
+    {
+        GenerateWithUi(Account());
+        var controller = Path.Combine(_root, "src/Crm.WebApi/Controllers/AccountsController.cs");
+        File.WriteAllText(controller, File.ReadAllText(controller).Replace("[HttpGet(\"lookup\")]", "")); // as generated before
+
+        var result = GenerateWithUi(Person());
+
+        Assert.Contains(result.Notes!, note => note.Contains("Regenerate Account"));
+        Assert.Contains("@bind-Value=\"_accountId\"", Read("src/Crm.WebUI/Pages/People/PersonDialog.razor"));
     }
 
 
