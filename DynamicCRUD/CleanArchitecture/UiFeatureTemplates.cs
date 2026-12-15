@@ -118,6 +118,13 @@ public static class UiFeatureTemplates
         var lowerSingular = singular.ToLowerInvariant();
         var model = $"{e.Name}Model";
         var foreignKeys = e.ForeignKeyFilters.ToList();
+        // Registers this page as a related list of each table a dropdown points at (see Common/RelatedListAttribute.cs).
+        var relatedLists = lookups.Where(l => foreignKeys.Contains(l.Property)).Select(l =>
+        {
+            var text = Words(e.PluralName);
+            if (lookups.Count(o => o.EntityName == l.EntityName) > 1) text += $" ({l.Label})";
+            return $"\n@attribute [RelatedList(\"{l.EntityName}\", \"{text.Replace("\"", "\\\"")}\", \"{e.RouteSegment}\", \"{Camel(l.Property.Name)}\")]";
+        });
         var searchLabels = e.SearchProperties.Select(p => p.Label.ToLowerInvariant()).ToList();
 
         string Caption(PropertyDefinition p) => Html(lookupOf.TryGetValue(p.Name, out var l) ? l.Label : p.Label);
@@ -168,7 +175,7 @@ public static class UiFeatureTemplates
             @if ({{p.Name}} is not null)
             {
                 <MudAlert Severity="Severity.Info" Dense="true" Class="mb-4">
-                    Showing {{lowerPlural}} with {{Html(p.Label)}} = @{{p.Name}}. <MudLink Href="{{e.RouteSegment}}">Show all</MudLink>
+                    {{(lookupOf.TryGetValue(p.Name, out var l) ? $"Showing {lowerPlural} for {Html(l.Label)} @({l.NamesField}.GetValueOrDefault({(p.IsReferenceType ? p.Name : p.Name + ".Value")}, {p.Name}.ToString()!))." : $"Showing {lowerPlural} with {Html(p.Label)} = @{p.Name}.")}} <MudLink Href="{{e.RouteSegment}}">Show all</MudLink>
                 </MudAlert>
             }
             """);
@@ -179,7 +186,7 @@ public static class UiFeatureTemplates
         return $$"""
             {{RazorHeader}}
             @page "/{{e.RouteSegment}}"
-            @attribute [EntityPage("{{title}}", "{{e.RouteSegment}}")]
+            @attribute [EntityPage("{{title}}", "{{e.RouteSegment}}")]{{string.Concat(relatedLists)}}
 
             @inject {{e.Name}}ApiClient Api{{lookupInjects}}
             @inject IDialogService DialogService
@@ -483,6 +490,10 @@ public static class UiFeatureTemplates
             {{Join(fields, 20)}}
                             </MudGrid>
                         </EditForm>
+                        @if (!IsNew)
+                        {
+                            <RelatedRecords Entity="{{e.Name}}" Key="@({{keyArgument}}.ToString())" OnOpen="Cancel" />
+                        }
                     }
                     else if (_error is null)
                     {

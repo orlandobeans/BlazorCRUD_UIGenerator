@@ -27,6 +27,8 @@ public static class UiSolutionTemplates
         yield return ($"{web}/Properties/launchSettings.json", WebUiLaunchSettings(n));
 
         yield return ($"{web}/Common/EntityPageAttribute.cs", EntityPageAttribute(n));
+        yield return ($"{web}/Common/RelatedListAttribute.cs", RelatedListAttribute(n));
+        yield return ($"{web}/Shared/Components/RelatedRecords.razor", RelatedRecords());
         yield return ($"{web}/Services/LayoutState.cs", LayoutState(n));
 
         yield return ($"{web}/ApiClients/ApiClientRegistration.cs", ApiClientRegistration(n));
@@ -278,6 +280,119 @@ public static class UiSolutionTemplates
         </body>
 
         </html>
+
+        """;
+
+    static string RelatedListAttribute(string n) => $$"""
+        using System.Reflection;
+
+        namespace {{n}}.WebUI.Common;
+
+        /// <summary>
+        /// Marks a list page as a related list of another table's records: the page of the "Account" table's records
+        /// shows a link to this page filtered by that record, e.g. Contacts → contacts?accountId=5. Generated on the child
+        /// list page, once per foreign key with a dropdown.
+        /// </summary>
+        /// <param name="parentEntity">The entity the foreign key refers to, e.g. "Account".</param>
+        /// <param name="title">Link text, e.g. "Contacts".</param>
+        /// <param name="href">This page's address, e.g. "contacts"; its API is at api/{href}.</param>
+        /// <param name="parameter">The query-string filter that takes the parent's key, e.g. "accountId".</param>
+        [AttributeUsage(AttributeTargets.Class, AllowMultiple = true)]
+        public sealed class RelatedListAttribute(string parentEntity, string title, string href, string parameter) : Attribute
+        {
+            public string ParentEntity { get; } = parentEntity;
+            public string Title { get; } = title;
+            public string Href { get; } = href;
+            public string Parameter { get; } = parameter;
+
+            /// <summary>The list page filtered to one parent record.</summary>
+            public string PageFor(string key) => $"{Href}?{Parameter}={Uri.EscapeDataString(key)}";
+
+            /// <summary>The API request that counts the related records (one item per page; the total is all that's used).</summary>
+            public string CountRequestFor(string key) => $"api/{Href}?pageSize=1&{Parameter}={Uri.EscapeDataString(key)}";
+        }
+
+        public static class RelatedLists
+        {
+            static readonly IReadOnlyList<RelatedListAttribute> All = typeof(RelatedLists).Assembly.GetTypes()
+                .SelectMany(t => t.GetCustomAttributes<RelatedListAttribute>())
+                .OrderBy(r => r.Title)
+                .ToList();
+
+            /// <summary>The lists of records that refer to the given entity, by title.</summary>
+            public static IReadOnlyList<RelatedListAttribute> For(string parentEntity) =>
+                All.Where(r => string.Equals(r.ParentEntity, parentEntity, StringComparison.OrdinalIgnoreCase)).ToList();
+        }
+
+        """;
+
+    static string RelatedRecords() => """
+        @* Links from one record to the lists of records that refer to it (see Common/RelatedListAttribute.cs), with counts. *@
+        @inject HttpClient Http
+        @inject NavigationManager Navigation
+
+        @if (_lists.Count > 0)
+        {
+            <MudDivider Class="my-4" />
+            <MudText Typo="Typo.subtitle2" Class="mb-2">Related</MudText>
+            <div class="d-flex flex-wrap gap-2">
+                @foreach (var list in _lists)
+                {
+                    <MudButton Variant="Variant.Outlined" Size="Size.Small" OnClick="@(() => OpenAsync(list))">
+                        @list.Title
+                        @if (_counts.TryGetValue(list, out var count))
+                        {
+                            <MudChip T="string" Size="Size.Small" Class="ml-2 my-0">@count</MudChip>
+                        }
+                    </MudButton>
+                }
+            </div>
+        }
+
+        @code {
+            /// <summary>The entity of the record shown, e.g. "Account".</summary>
+            [Parameter, EditorRequired] public string Entity { get; set; } = "";
+
+            /// <summary>The record's key.</summary>
+            [Parameter, EditorRequired] public string Key { get; set; } = "";
+
+            /// <summary>Called before leaving for a related list, e.g. to close the dialog showing the record.</summary>
+            [Parameter] public EventCallback OnOpen { get; set; }
+
+            IReadOnlyList<RelatedListAttribute> _lists = [];
+            readonly Dictionary<RelatedListAttribute, int> _counts = [];
+
+            protected override async Task OnParametersSetAsync()
+            {
+                _lists = RelatedLists.For(Entity);
+                _counts.Clear();
+                await Task.WhenAll(_lists.Select(CountAsync));
+            }
+
+            async Task CountAsync(RelatedListAttribute list)
+            {
+                try
+                {
+                    var page = await Http.GetFromJsonAsync<PageCount>(list.CountRequestFor(Key));
+                    if (page is not null)
+                    {
+                        _counts[list] = page.TotalCount;
+                    }
+                }
+                catch (Exception exception) when (exception is HttpRequestException or System.Text.Json.JsonException)
+                {
+                    // The link still works without a count.
+                }
+            }
+
+            async Task OpenAsync(RelatedListAttribute list)
+            {
+                await OnOpen.InvokeAsync();
+                Navigation.NavigateTo(list.PageFor(Key));
+            }
+
+            sealed record PageCount(int TotalCount);
+        }
 
         """;
 

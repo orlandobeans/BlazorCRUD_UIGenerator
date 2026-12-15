@@ -963,6 +963,27 @@ public sealed class CleanArchitectureGeneratorTests : IDisposable
         Assert.Equal(12, CleanArchitectureGenerator.ExistingFeatureFiles("Crm", _root, Member()).Count); // 11 + GetCurrentMemberQuery
     }
 
+
+    [Fact]
+    public void Generate_ForeignKeys_ListTheChildRecordsOnTheParent()
+    {
+        GenerateWithUi(Account());
+        GenerateWithUi(Person());
+
+        var people = Read("src/Crm.WebUI/Pages/People/Index.razor");
+        Assert.Contains("@attribute [RelatedList(\"Account\", \"People (Account)\", \"people\", \"accountId\")]", people);
+        Assert.Contains("@attribute [RelatedList(\"Account\", \"People (Backup Account)\", \"people\", \"backupAccountId\")]", people);
+        Assert.Contains("@attribute [RelatedList(\"Person\", \"People\", \"people\", \"managerId\")]", people);
+        Assert.DoesNotContain("RelatedList(\"User\"", people); // dbo.User isn't generated
+        Assert.Contains("Showing people for Account @(_accountIdNames.GetValueOrDefault(AccountId.Value, AccountId.ToString()!)).", people);
+
+        // Every dialog shows whatever lists refer to its table, so the parent needs no regenerating.
+        var accountDialog = Read("src/Crm.WebUI/Pages/Accounts/AccountDialog.razor");
+        Assert.Contains("<RelatedRecords Entity=\"Account\" Key=\"@(Id!.Value.ToString())\" OnOpen=\"Cancel\" />", accountDialog);
+        Assert.Contains("public static IReadOnlyList<RelatedListAttribute> For(string parentEntity)",
+            Read("src/Crm.WebUI/Common/RelatedListAttribute.cs"));
+        Assert.Contains("list.CountRequestFor(Key)", Read("src/Crm.WebUI/Shared/Components/RelatedRecords.razor"));
+    }
     [Fact]
     public void Generate_OwnerColumns_StartWithTheSignedInUser()
     {
