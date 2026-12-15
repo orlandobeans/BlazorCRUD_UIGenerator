@@ -264,6 +264,32 @@
                 <label class="form-check-label" for="CleanIncludeAuth">Add authentication (Identity on the AspNet* tables, JWT, login and register pages, Google and Microsoft sign-in, seeded admin)</label>
             </div>
         </div>
+        <div class="col-12 mt-3" id="BatchTables">
+            <label class="col-form-label col-form-label-sm">
+                Several tables at once: tick them and generate them together, each with its columns' defaults. They are
+                generated in an order that gives every foreign key its dropdown (the tables it points at first).
+                The table filter above narrows this list.
+            </label>
+            <div class="border rounded p-2" style="max-height: 220px; overflow-y: auto; columns: 4; font-size: smaller">
+                @foreach (var table in databaseTables.Select(t => t.Tablename!))
+                {
+                    <div class="form-check">
+                        <input class="form-check-input" type="checkbox" id="@($"batch-{table}")" checked="@batchTables.Contains(table)"
+                               @onchange="@(e => ToggleBatchTable(table, e.Value is true))" />
+                        <label class="form-check-label" for="@($"batch-{table}")">@table</label>
+                    </div>
+                }
+            </div>
+            <div class="btn-group mt-2">
+                <button class="btn btn-sm btn-outline-secondary" type="button" @onclick="SelectAllBatchTables"
+                        title="Every table in the list except AspNet*, __EFMigrationsHistory and sysdiagrams">Select all</button>
+                <button class="btn btn-sm btn-outline-secondary" type="button" @onclick="@(() => batchTables.Clear())">Select none</button>
+                <button class="btn btn-sm btn-success" type="button" id="GenerateBatch" disabled="@(batchTables.Count == 0)"
+                        @onclick="ShowBatchConfirmDialog">
+                    Generate @batchTables.Count selected @(batchTables.Count == 1 ? "table" : "tables")
+                </button>
+            </div>
+        </div>
     }
     else
     {
@@ -284,6 +310,49 @@
                     -    <u>G</u>enerate @(UseCleanArchitecture ? "Web API Feature" : "C# Classes")
                 </button>
             </div>
+        </div>
+    }
+    @if (batchResults.Count > 0)
+    {
+        <div class="col-12 mt-3" id="BatchResults">
+            <p class="text-success">Generated @batchResults.Count(r => r.Result is not null) of @batchResults.Count tables in <code>@CleanRootFolder</code>, in this order:</p>
+            <table class="table table-sm" style="font-size: smaller">
+                <thead><tr><th>Table</th><th>Feature</th><th>Created</th><th>Overwritten</th><th>Warnings and notes</th></tr></thead>
+                <tbody>
+                    @foreach (var outcome in batchResults)
+                    {
+                        <tr>
+                            <td>@outcome.Table</td>
+                            <td>@outcome.Plural</td>
+                            @if (outcome.Result is { } result)
+                            {
+                                <td>@result.Created.Count</td>
+                                <td>@result.Overwritten.Count</td>
+                                <td>
+                                    @foreach (var warning in result.Warnings)
+                                    {
+                                        <div class="text-warning">@warning</div>
+                                    }
+                                    @foreach (var note in result.Notes ?? [])
+                                    {
+                                        <div>@note</div>
+                                    }
+                                </td>
+                            }
+                            else
+                            {
+                                <td colspan="3" class="text-danger">Failed: @outcome.Error</td>
+                            }
+                        </tr>
+                    }
+                </tbody>
+            </table>
+            <p>Build and run it with:</p>
+            <pre class="p-2 border">dotnet run --project "@System.IO.Path.Combine(CleanRootFolder ?? "", "src", CleanSolutionName + ".WebApi")"</pre>
+            @if (batchResults.Select(r => r.Result?.UserSecretsPath).FirstOrDefault(p => p != null) is { } secretsPath)
+            {
+                <p>Secrets (connection string, JWT signing key, admin password) were stored in user secrets for the WebApi project (<code>@secretsPath</code>), not in the generated source.</p>
+            }
         </div>
     }
     @if (cleanResult != null)
@@ -393,11 +462,15 @@
     <dialog open="true" style="position:absolute;left: 0px;top: 200px;z-index: 900;min-width:500px;min-height:230px"
         class="border border-danger border-4 ">
         <h1 class="text-center">Confirm File Overwrite</h1>
-        @if (UseCleanArchitecture)
+        @if (UseCleanArchitecture || batchMode)
         {
+            @if (batchMode)
+            {
+                <h2 class="text-center">Generate @batchEntities.Count @(batchEntities.Count == 1 ? "table" : "tables"): @string.Join(", ", batchEntities.Select(b => b.Entity.PluralName))</h2>
+            }
             @if (filesToOverwrite.Count == 0)
             {
-                <h2 class="text-center">No existing files for @ModelName will be overwritten.</h2>
+                <h2 class="text-center">No existing files for @(batchMode ? "them" : ModelName) will be overwritten.</h2>
             }
             else
             {

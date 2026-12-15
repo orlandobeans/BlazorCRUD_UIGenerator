@@ -88,6 +88,8 @@ Pick **Clean Architecture Web API** under *Generate* on the generator page to pr
 
 The first table you generate creates the solution; every later table only adds its own files (entity, configuration, DTO, mappings, list, get-by-id and lookup queries, create/update/delete commands, controller). Handlers, validators, configurations and controllers are found by assembly scanning, so nothing needs registering. Solution-level files are never overwritten; a table's own files are overwritten when you regenerate that table, and the confirm dialog lists them first. The connection string is stored in user secrets for the WebApi project, not in the generated source.
 
+To generate **several tables at once**, tick them in the list under the Clean Architecture settings (the table filter narrows it; *Select all* leaves out `AspNet*`, `__EFMigrationsHistory` and `sysdiagrams`) and press *Generate N selected tables*. Each table gets its columns' defaults, as *Populate Columns* loads them, and its default model and plural names; generate a table on its own to change those. They are generated in an order that lets every foreign key get its dropdown: the users table first, then each table after the tables it points at. A cycle of foreign keys is broken where it is found, and that table's note says to regenerate it. One confirmation lists every file that will be overwritten, and the result shows each table's counts, warnings and notes.
+
 Add a `CleanArchitecture` section to the project's entry in `projectMappings.json`:
 
 ```json

@@ -141,6 +141,44 @@ public static partial class CleanArchitectureGenerator
         return null;
     }
 
+    /// <summary>
+    /// The order to generate several tables in, so that each table's dropdowns, owners and audit users find the tables
+    /// they point at: the users table first (other tables' owners and audit columns refer to it), then every table after the tables its
+    /// foreign keys point at, otherwise keeping the given order. A cycle of foreign keys is broken where it is found:
+    /// that table's dropdown back into the cycle stays a plain input, and its note says to regenerate it.
+    /// </summary>
+    public static IReadOnlyList<EntityDefinition> OrderForGeneration(IEnumerable<EntityDefinition> entities)
+    {
+        var all = entities.ToList();
+        var byTable = new Dictionary<(string, string), EntityDefinition>();
+        foreach (var e in all) byTable.TryAdd((e.Schema.ToLowerInvariant(), e.TableName.ToLowerInvariant()), e);
+
+        var ordered = new List<EntityDefinition>();
+        var visiting = new HashSet<EntityDefinition>();
+        var done = new HashSet<EntityDefinition>();
+        void Visit(EntityDefinition e)
+        {
+            if (done.Contains(e) || !visiting.Add(e)) return; // already placed, or a cycle
+            foreach (var property in e.Properties.Where(p => p.ReferencedTable is not null))
+            {
+                var (schema, table) = SplitTableName(property.ReferencedTable!);
+                if (byTable.TryGetValue((schema.ToLowerInvariant(), table.ToLowerInvariant()), out var parent) && parent != e)
+                {
+                    Visit(parent);
+                }
+            }
+            visiting.Remove(e);
+            done.Add(e);
+            ordered.Add(e);
+        }
+
+        foreach (var e in all.Where(e => e.IdentityLinkProperty is not null).Concat(all))
+        {
+            Visit(e);
+        }
+        return ordered;
+    }
+
     static (string Schema, string Table) SplitTableName(string qualified)
     {
         var dot = qualified.IndexOf('.');

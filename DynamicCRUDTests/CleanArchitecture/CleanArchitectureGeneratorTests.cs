@@ -984,6 +984,40 @@ public sealed class CleanArchitectureGeneratorTests : IDisposable
             Read("src/Crm.WebUI/Common/RelatedListAttribute.cs"));
         Assert.Contains("list.CountRequestFor(Key)", Read("src/Crm.WebUI/Shared/Components/RelatedRecords.razor"));
     }
+
+    [Fact]
+    public void OrderForGeneration_PutsTheUsersTableAndReferencedTablesFirst()
+    {
+        var order = CleanArchitectureGenerator.OrderForGeneration([Deal(), Person(), Account(), Member()]);
+
+        Assert.Equal(["Member", "Deal", "Account", "Person"], order.Select(e => e.Name));
+    }
+
+    [Fact]
+    public void OrderForGeneration_BreaksACycleOfForeignKeys()
+    {
+        var team = Entity("Team", "Teams", "dbo.Team",
+        [
+            Column("Id", "int", required: true, key: true, identity: true),
+            References(Column("CaptainId", "int"), "dbo.Player"),
+        ]);
+        var player = Entity("Player", "Players", "dbo.Player",
+        [
+            Column("Id", "int", required: true, key: true, identity: true),
+            References(Column("TeamId", "int"), "dbo.Team"),
+        ]);
+
+        Assert.Equal(["Player", "Team"], CleanArchitectureGenerator.OrderForGeneration([team, player]).Select(e => e.Name));
+    }
+
+    [Fact]
+    public void Generate_SeveralTablesInOrder_GivesEveryForeignKeyItsDropdown()
+    {
+        var results = CleanArchitectureGenerator.OrderForGeneration([Person(), Account()]).Select(GenerateWithUi).ToList();
+
+        Assert.DoesNotContain(results.SelectMany(r => r.Notes ?? []), note => note.Contains("refers to dbo.Account"));
+        Assert.Contains("SearchLookupAsync<int>(\"api/accounts\", text, token)", Read("src/Crm.WebUI/Pages/People/PersonDialog.razor"));
+    }
     [Fact]
     public void Generate_OwnerColumns_StartWithTheSignedInUser()
     {

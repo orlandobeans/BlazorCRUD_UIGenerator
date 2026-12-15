@@ -429,18 +429,11 @@ public partial class BlazorCRUDGeneration : ComponentBase
             return;
         }
         DbContextName = GetDbContextName(ConnectionString);
-        PluralName = $"{tablename}";
-        PluralName = PluralName.Replace($"{SchemaName}.", "").Replace("_", "");
-        PluralName = StringHelperService.RemoveUnsupportedCharacters(PluralName);
-        PluralName = PluralName.Pluralize();
-        ModelName = $"{tablename}";
-        ModelName = ModelName.Replace($"{SchemaName}.", "").Replace("_", "");
-        ModelName = ModelName.Singularize();
+        (ModelName, PluralName) = DefaultNames(Tablename, SchemaName);
         if (ModelName.ToLower().EndsWith("s"))
         {
             Message = "Please check the model is Not Plural";
         }
-        ModelName = StringHelperService.RemoveUnsupportedCharacters(ModelName);
         Columns = DatabaseMetaDataService.GetColumnNames(ConnectionString, Tablename, SchemaName, ModelName);
         PopulateColumnsCaption = "Populate Columns";
     }
@@ -520,6 +513,8 @@ public partial class BlazorCRUDGeneration : ComponentBase
     }
     private void ShowConfirmDialog()
     {
+        batchMode = false;
+        batchResults = [];
         filesToOverwrite = Array.Empty<string>();
         if (UseCleanArchitecture)
         {
@@ -536,7 +531,11 @@ public partial class BlazorCRUDGeneration : ComponentBase
     {
         if (confirmed)
         {
-            if (UseCleanArchitecture)
+            if (batchMode)
+            {
+                GenerateBatch();
+            }
+            else if (UseCleanArchitecture)
             {
                 GenerateCleanArchitecture();
             }
@@ -581,6 +580,129 @@ public partial class BlazorCRUDGeneration : ComponentBase
             Message = error;
         }
         return entity;
+    }
+
+    /// <summary>Model and plural names for a table, e.g. dbo.Account_Notes → (AccountNote, AccountNotes).</summary>
+    private static (string Model, string Plural) DefaultNames(string qualifiedTable, string schema)
+    {
+        var name = qualifiedTable.Replace($"{schema}.", "").Replace("_", "");
+        var plural = StringHelperService.RemoveUnsupportedCharacters(name).Pluralize();
+        var model = StringHelperService.RemoveUnsupportedCharacters(name.Singularize());
+        return (model, plural);
+    }
+
+    // Several tables at once: each is generated with its columns' defaults, as Populate Columns loads them.
+    private readonly HashSet<string> batchTables = new(StringComparer.OrdinalIgnoreCase);
+    private bool batchMode;
+    private List<(string Table, EntityDefinition Entity)> batchEntities = [];
+    private List<BatchOutcome> batchResults = [];
+
+    private sealed record BatchOutcome(string Table, string Name, string Plural, GenerationResult? Result, string? Error);
+
+    /// <summary>Tables that "Select all" leaves out: sign-in, migration and diagram tables.</summary>
+    private static bool IsSystemTable(string table)
+    {
+        var name = table.Contains('.') ? table[(table.IndexOf('.') + 1)..] : table;
+        return name.StartsWith("AspNet", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("__EF", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("sysdiagrams", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void ToggleBatchTable(string table, bool selected)
+    {
+        if (selected) batchTables.Add(table);
+        else batchTables.Remove(table);
+    }
+
+    private void SelectAllBatchTables()
+    {
+        foreach (var table in databaseTables.Select(t => t.Tablename!).Where(t => !IsSystemTable(t)))
+        {
+            batchTables.Add(table);
+        }
+    }
+
+    /// <summary>Loads each selected table's columns and checks the settings; asks before overwriting.</summary>
+    private void ShowBatchConfirmDialog()
+    {
+        Message = null;
+        cleanResult = null;
+        batchResults = [];
+        var settingsError = CleanArchitectureGenerator.Validate(CleanSolutionName, CleanRootFolder, CleanDbContextName);
+        if (settingsError is null && CleanIncludeUi && UiTemplate.Load(CleanUiTemplateFolder, out var templateError) is null)
+        {
+            settingsError = templateError;
+        }
+        if (settingsError is not null)
+        {
+            Message = settingsError;
+            return;
+        }
+
+        var problems = new List<string>();
+        batchEntities = [];
+        foreach (var table in batchTables.Order(StringComparer.OrdinalIgnoreCase))
+        {
+            var schema = table.Contains('.') ? table[..table.IndexOf('.')] : SchemaName;
+            if (table[(schema.Length + 1)..].Contains('.'))
+            {
+                problems.Add($"{table}: table names with dots aren't supported.");
+                continue;
+            }
+            var (model, plural) = DefaultNames(table, schema);
+            if (model == plural)
+            {
+                problems.Add($"{table}: its model and plural names are both {model}; generate it on its own to name it.");
+                continue;
+            }
+            var columns = DatabaseMetaDataService.GetColumnNames(ConnectionString, table, schema, model);
+            var entity = EntityDefinition.FromColumns(columns, model, plural, table, schema, out var error);
+            if (entity is null)
+            {
+                problems.Add($"{table}: {error}");
+                continue;
+            }
+            batchEntities.Add((table, entity));
+        }
+        foreach (var clash in batchEntities.GroupBy(b => b.Entity.Name, StringComparer.OrdinalIgnoreCase).Where(g => g.Count() > 1))
+        {
+            problems.Add($"{string.Join(" and ", clash.Select(c => c.Table))} would both be called {clash.Key}; generate them one at a time.");
+            batchEntities.RemoveAll(b => clash.Contains(b));
+        }
+        if (problems.Count > 0)
+        {
+            Message = string.Join(" ", problems);
+        }
+        if (batchEntities.Count == 0)
+        {
+            return;
+        }
+
+        filesToOverwrite = batchEntities
+            .SelectMany(b => CleanArchitectureGenerator.ExistingFeatureFiles(CleanSolutionName!, CleanRootFolder!, b.Entity, CleanIncludeUi))
+            .ToList();
+        batchMode = true;
+        showConfirmDialog = true;
+    }
+
+    private void GenerateBatch()
+    {
+        batchMode = false;
+        var tableOf = batchEntities.ToDictionary(b => b.Entity, b => b.Table);
+        batchResults = [];
+        foreach (var entity in CleanArchitectureGenerator.OrderForGeneration(batchEntities.Select(b => b.Entity)))
+        {
+            try
+            {
+                var result = CleanArchitectureGenerator.Generate(CleanSolutionName!, CleanRootFolder!, CleanDbContextName!, entity,
+                    ConnectionString, CleanIncludeUi, CleanUiTemplateFolder, CleanIncludeAuth);
+                batchResults.Add(new BatchOutcome(tableOf[entity], entity.Name, entity.PluralName, result, null));
+            }
+            catch (Exception exception)
+            {
+                batchResults.Add(new BatchOutcome(tableOf[entity], entity.Name, entity.PluralName, null, exception.Message));
+            }
+        }
     }
 
     private void GenerateCleanArchitecture()
