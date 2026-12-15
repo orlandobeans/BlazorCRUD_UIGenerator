@@ -30,7 +30,7 @@ public static class UiFeatureTemplates
     static string Model(string n, EntityDefinition e)
     {
         var lines = new List<string>();
-        foreach (var p in e.Properties)
+        foreach (var p in e.PublicProperties)
         {
             // The API fills audit columns, so the form never asks for them.
             var needsRequired = p.Audit == AuditRole.None
@@ -320,6 +320,26 @@ public static class UiFeatureTemplates
         var dialogLookups = lookupOf.Values.ToList();
         var lookupInjects = dialogLookups.Count == 0 ? "" : "\n@inject HttpClient Http";
         var lookupFields = dialogLookups.Select(l => $"LookupItem<{l.KeyType}>? {l.Field};");
+        // Owner dropdowns start with the signed-in user's own record (from the user table's "me" endpoint).
+        var currentLookupMethod = !dialogLookups.Any(l => l.DefaultsToCurrentUser) ? "" : """
+
+
+                /// <summary>The signed-in user's own record in the user table, or null when they have none.</summary>
+                async Task<LookupItem<TKey>?> CurrentLookupAsync<TKey>(string resource)
+                {
+                    try
+                    {
+                        using var response = await Http.GetAsync($"{resource}/me");
+                        return response.StatusCode == System.Net.HttpStatusCode.OK
+                            ? await response.Content.ReadFromJsonAsync<LookupItem<TKey>>()
+                            : null;
+                    }
+                    catch (HttpRequestException)
+                    {
+                        return null;
+                    }
+                }
+            """;
         var lookupLoads = dialogLookups.Select(l =>
         {
             var p = l.Property;
@@ -327,7 +347,11 @@ public static class UiFeatureTemplates
                 : p.IsReferenceType ? $"!string.IsNullOrEmpty(_model.{p.Name})"
                 : "!IsNew";
             var value = p.IsNullable ? Camel(p.Name) : $"_model.{p.Name}";
-            return $"if ({condition})\n{{\n    {l.Field} = await FindLookupAsync(\"{l.Resource}\", {value});\n}}";
+            var find = $"if ({condition})\n{{\n    {l.Field} = await FindLookupAsync(\"{l.Resource}\", {value});\n}}";
+            return l.DefaultsToCurrentUser
+                ? $"if (IsNew)\n{{\n    {l.Field} = await CurrentLookupAsync<{l.KeyType}>(\"{l.Resource}\");\n}}\nelse" +
+                  (condition == "!IsNew" ? "\n" + find[(find.IndexOf('\n') + 1)..] : " " + find)
+                : find;
         });
         var requiredLookups = dialogLookups.Where(l => !l.Property.IsNullable).ToList();
         var lookupChecks = requiredLookups.Select(l =>
@@ -389,7 +413,7 @@ public static class UiFeatureTemplates
                     {
                         return new LookupItem<TKey>(id, id.ToString()!);
                     }
-                }
+                }{{currentLookupMethod}}
             """;
 
         var keyField = key.IsDatabaseGenerated || Field(key) is null
@@ -596,7 +620,7 @@ public static class UiFeatureTemplates
     static List<PropertyDefinition> ListColumns(EntityDefinition e, IReadOnlyList<ForeignKeyLookup>? lookups = null)
     {
         // Deleted rows never reach the list, so IsDeleted, DeletedOn and DeletedBy would always be empty.
-        var displayable = e.Properties.Where(p => !p.IsKey && p.ClrType != "byte[]" && !p.IsDeletionColumn).ToList();
+        var displayable = e.PublicProperties.Where(p => !p.IsKey && p.ClrType != "byte[]" && !p.IsDeletionColumn).ToList();
         var picked = displayable.Where(p => p.Searchable || p.Sortable).ToList();
         var columns = picked.Count > 0 ? picked : displayable;
         var looked = (lookups ?? []).Select(l => l.Property).Where(displayable.Contains).ToList();

@@ -9,8 +9,13 @@ namespace DynamicCRUD.CleanArchitecture;
 public static class FeatureTemplates
 {
     /// <summary>Returns (relative path, content) for every file of one table.</summary>
-    public static IEnumerable<(string Path, string Content)> All(string n, EntityDefinition e)
+    /// <param name="users">
+    /// The solution's user table, if one is generated: "who" columns that hold its key are filled with the signed-in
+    /// user's record. Null when there is none, or for the user table itself (it is found from <paramref name="e"/>).
+    /// </param>
+    public static IEnumerable<(string Path, string Content)> All(string n, EntityDefinition e, UserTable? users = null)
     {
+        users ??= UserTable.From(e);
         var features = $"src/{n}.Application/Features/{e.PluralName}";
         yield return ($"src/{n}.Domain/Entities/{e.Name}.cs", Entity(n, e));
         yield return ($"src/{n}.Infrastructure/Persistence/Configurations/{e.Name}Configuration.cs", Configuration(n, e));
@@ -19,9 +24,13 @@ public static class FeatureTemplates
         yield return ($"{features}/Queries/Get{e.PluralName}Query.cs", ListQuery(n, e));
         yield return ($"{features}/Queries/Get{e.Name}ByIdQuery.cs", GetByIdQuery(n, e));
         yield return ($"{features}/Queries/Get{e.PluralName}LookupQuery.cs", LookupQuery(n, e));
-        yield return ($"{features}/Commands/Create{e.Name}Command.cs", CreateCommand(n, e));
-        yield return ($"{features}/Commands/Update{e.Name}Command.cs", UpdateCommand(n, e));
-        yield return ($"{features}/Commands/Delete{e.Name}Command.cs", DeleteCommand(n, e));
+        yield return ($"{features}/Commands/Create{e.Name}Command.cs", CreateCommand(n, e, users));
+        yield return ($"{features}/Commands/Update{e.Name}Command.cs", UpdateCommand(n, e, users));
+        yield return ($"{features}/Commands/Delete{e.Name}Command.cs", DeleteCommand(n, e, users));
+        if (e.IdentityLinkProperty is not null)
+        {
+            yield return ($"{features}/Queries/GetCurrent{e.Name}Query.cs", CurrentRecordQuery(n, e));
+        }
         yield return ($"src/{n}.WebApi/Controllers/{e.PluralName}Controller.cs", Controller(n, e));
     }
 
@@ -93,7 +102,7 @@ public static class FeatureTemplates
 
         public sealed class {{e.Name}}Dto
         {
-        {{Join(e.Properties, p => $"public {p.TypeName} {p.Name} {{ get; init; }}{p.Initializer}", 4)}}
+        {{Join(e.PublicProperties, p => $"public {p.TypeName} {p.Name} {{ get; init; }}{p.Initializer}", 4)}}
         }
 
         """;
@@ -110,12 +119,12 @@ public static class FeatureTemplates
             /// <summary>Projection used in queries, so EF Core selects only the DTO's columns.</summary>
             public static readonly Expression<Func<{{e.Name}}, {{e.Name}}Dto>> ToDtoExpression = entity => new {{e.Name}}Dto
             {
-        {{Join(e.Properties, p => $"{p.Name} = entity.{p.Name},", 12)}}
+        {{Join(e.PublicProperties, p => $"{p.Name} = entity.{p.Name},", 12)}}
             };
 
             public static {{e.Name}}Dto ToDto(this {{e.Name}} entity) => new()
             {
-        {{Join(e.Properties, p => $"{p.Name} = entity.{p.Name},", 12)}}
+        {{Join(e.PublicProperties, p => $"{p.Name} = entity.{p.Name},", 12)}}
             };
         }
 
@@ -230,12 +239,59 @@ public static class FeatureTemplates
     /// Id and display name of records, for dropdowns and lists of tables that refer to this one: by search text, or for
     /// given ids (to show the names of records already chosen).
     /// </summary>
+    /// <summary>C# for a record's name in a lookup, e.g. e.FirstName + " " + e.LastName.</summary>
+    static string LookupName(EntityDefinition e)
+    {
+        var display = e.DisplayProperties;
+        string Text(PropertyDefinition p) => p.IsNullable ? $"(e.{p.Name} ?? \"\")" : $"e.{p.Name}";
+        return display.Count == 0 ? $"e.{e.Key.Name}.ToString()" : string.Join(" + \" \" + ", display.Select(Text));
+    }
+
+    /// <summary>
+    /// For the user table: the signed-in user's own record as id and name, so owner dropdowns can start with it.
+    /// </summary>
+    static string CurrentRecordQuery(string n, EntityDefinition e)
+    {
+        var key = e.Key;
+        var link = e.IdentityLinkProperty!;
+        return $$"""
+            {{Header}}
+            using {{n}}.Application.Common.Interfaces;
+            using {{n}}.Application.Common.Models;
+            using {{n}}.Domain.Entities;
+            using MediatR;
+            using Microsoft.EntityFrameworkCore;
+
+            namespace {{n}}.Application.Features.{{e.PluralName}}.Queries;
+
+            /// <summary>The signed-in user's {{e.Name}} record (matched by {{link.Name}}), or null when they have none.</summary>
+            public sealed record GetCurrent{{e.Name}}Query : IRequest<LookupItem<{{key.ClrType}}>?>;
+
+            public sealed class GetCurrent{{e.Name}}QueryHandler(IApplicationDbContext context, ICurrentUser currentUser)
+                : IRequestHandler<GetCurrent{{e.Name}}Query, LookupItem<{{key.ClrType}}>?>
+            {
+                public async Task<LookupItem<{{key.ClrType}}>?> Handle(GetCurrent{{e.Name}}Query request, CancellationToken cancellationToken)
+                {
+                    if (currentUser.UserId is not { } identityId)
+                    {
+                        return null;
+                    }
+
+                    return await context.Set<{{e.Name}}>().AsNoTracking()
+                        .Where(e => e.{{link.Name}} == identityId)
+                        .Select(e => new LookupItem<{{key.ClrType}}>(e.{{key.Name}}, {{LookupName(e)}}))
+                        .FirstOrDefaultAsync(cancellationToken);
+                }
+            }
+
+            """;
+    }
+
     static string LookupQuery(string n, EntityDefinition e)
     {
         var key = e.Key;
         var display = e.DisplayProperties;
-        string Text(PropertyDefinition p) => p.IsNullable ? $"(e.{p.Name} ?? \"\")" : $"e.{p.Name}";
-        var name = display.Count == 0 ? $"e.{key.Name}.ToString()" : string.Join(" + \" \" + ", display.Select(Text));
+        var name = LookupName(e);
         var order = display.Count == 0
             ? $".OrderBy(e => e.{key.Name})"
             : string.Concat(display.Select((p, i) => $".{(i == 0 ? "OrderBy" : "ThenBy")}(e => e.{p.Name})"));
@@ -310,16 +366,16 @@ public static class FeatureTemplates
             """;
     }
 
-    static string CreateCommand(string n, EntityDefinition e)
+    static string CreateCommand(string n, EntityDefinition e, UserTable? users)
     {
         var properties = e.CreateProperties.ToList();
-        var audit = Audit(e, [AuditRole.CreatedOn, AuditRole.CreatedBy, AuditRole.ChangedOn, AuditRole.ChangedBy], (p, v) => $"{p.Name} = {v},");
+        var audit = Audit(e, users, [AuditRole.CreatedOn, AuditRole.CreatedBy, AuditRole.ChangedOn, AuditRole.ChangedBy], (p, v) => $"{p.Name} = {v},");
         return $$"""
             {{Header}}
             using FluentValidation;
             using {{n}}.Application.Common.Interfaces;
             using {{n}}.Domain.Entities;
-            using MediatR;
+            using MediatR;{{audit.Usings}}
 
             namespace {{n}}.Application.Features.{{e.PluralName}}.Commands;
 
@@ -356,18 +412,18 @@ public static class FeatureTemplates
             """;
     }
 
-    static string UpdateCommand(string n, EntityDefinition e)
+    static string UpdateCommand(string n, EntityDefinition e, UserTable? users)
     {
         var properties = e.UpdateProperties.ToList();
         var validated = new[] { e.Key }.Concat(properties).ToList();
-        var audit = Audit(e, [AuditRole.ChangedOn, AuditRole.ChangedBy], (p, v) => $"entity.{p.Name} = {v};");
+        var audit = Audit(e, users, [AuditRole.ChangedOn, AuditRole.ChangedBy], (p, v) => $"entity.{p.Name} = {v};");
         return $$"""
             {{Header}}
             using FluentValidation;
             using {{n}}.Application.Common.Exceptions;
             using {{n}}.Application.Common.Interfaces;
             using {{n}}.Domain.Entities;
-            using MediatR;
+            using MediatR;{{audit.Usings}}
 
             namespace {{n}}.Application.Features.{{e.PluralName}}.Commands;
 
@@ -402,12 +458,12 @@ public static class FeatureTemplates
             """;
     }
 
-    static string DeleteCommand(string n, EntityDefinition e)
+    static string DeleteCommand(string n, EntityDefinition e, UserTable? users)
     {
         var audit = e.IsSoftDelete
-            ? Audit(e, [AuditRole.IsDeleted, AuditRole.DeletedOn, AuditRole.DeletedBy, AuditRole.ChangedOn, AuditRole.ChangedBy],
+            ? Audit(e, users, [AuditRole.IsDeleted, AuditRole.DeletedOn, AuditRole.DeletedBy, AuditRole.ChangedOn, AuditRole.ChangedBy],
                 (p, v) => $"entity.{p.Name} = {v};")
-            : ("", "", [$"context.Set<{e.Name}>().Remove(entity);"]);
+            : ("", "", [$"context.Set<{e.Name}>().Remove(entity);"], "");
         var summary = e.IsSoftDelete
             ? $"Marks a {Words(e.Name)} as deleted: the row stays in the table, and queries no longer return it."
             : $"Deletes a {Words(e.Name)}.";
@@ -416,7 +472,7 @@ public static class FeatureTemplates
             using {{n}}.Application.Common.Exceptions;
             using {{n}}.Application.Common.Interfaces;
             using {{n}}.Domain.Entities;
-            using MediatR;
+            using MediatR;{{audit.Usings}}
 
             namespace {{n}}.Application.Features.{{e.PluralName}}.Commands;
 
@@ -444,13 +500,14 @@ public static class FeatureTemplates
     /// <summary>
     /// Assignments that fill the table's audit columns with the time and the signed-in user, the handler's extra
     /// constructor parameters, and the line that reads the clock. Empty when the table has none of these columns.
-    /// "Who" columns that aren't text are skipped: they can't hold the signed-in user's id.
+    /// Text "who" columns get the user's name. Other "who" columns get the key of the user's record in the user table when
+    /// their type matches its key, and are skipped otherwise: they can't hold the signed-in user.
     /// </summary>
-    static (string Parameters, string Now, List<string> Lines) Audit(
-        EntityDefinition e, AuditRole[] roles, Func<PropertyDefinition, string, string> assign)
+    static (string Parameters, string Now, List<string> Lines, string Usings) Audit(
+        EntityDefinition e, UserTable? users, AuditRole[] roles, Func<PropertyDefinition, string, string> assign)
     {
         var lines = new List<string>();
-        bool usesClock = false, usesUser = false;
+        bool usesClock = false, usesUser = false, usesRecord = false;
         foreach (var role in roles)
         {
             if (e.AuditProperty(role) is not { } p) continue;
@@ -459,19 +516,28 @@ public static class FeatureTemplates
                 AuditRole.IsDeleted => "true",
                 _ when p.IsAuditUser && p.IsString =>
                     $"currentUser.AuditName({(p.MaxLength is { } max ? max.ToString() : "")}){(p.IsNullable ? "" : " ?? \"system\"")}",
+                _ when p.IsAuditUser && users is not null && p.ClrType == users.KeyType => "userRecordId",
                 _ when p.IsAuditUser => null,
                 _ => p.ClrType == "DateTimeOffset" ? "now" : (e.UsesLocalTime ? "now.DateTime" : "now.UtcDateTime"),
             };
             if (value is null) continue;
             usesClock |= value.StartsWith("now", StringComparison.Ordinal);
             usesUser |= value.StartsWith("currentUser", StringComparison.Ordinal);
+            usesRecord |= value == "userRecordId";
             lines.Add(assign(p, value));
         }
-        var parameters = (usesUser ? ", ICurrentUser currentUser" : "") + (usesClock ? ", TimeProvider clock" : "");
+        var parameters = (usesUser || usesRecord ? ", ICurrentUser currentUser" : "") + (usesClock ? ", TimeProvider clock" : "");
         var now = !usesClock ? "" : e.UsesLocalTime
-            ? "\n        var now = clock.GetLocalNow(); // local time, as the database's defaults (getdate()) record\n"
-            : "\n        var now = clock.GetUtcNow();\n";
-        return (parameters, now, lines);
+            ? "\n        var now = clock.GetLocalNow(); // local time, as the database's defaults (getdate()) record"
+            : "\n        var now = clock.GetUtcNow();";
+        if (usesRecord)
+        {
+            now += $"\n        // The signed-in user's {users!.EntityName} record, matched by {users.LinkProperty}; null when they have none.\n" +
+                   string.Join("\n", users.RecordIdQuery.Split('\n').Select(l => "        " + l));
+        }
+        if (now.Length > 0) now += "\n";
+        var usings = usesRecord ? "\nusing Microsoft.EntityFrameworkCore;" : "";
+        return (parameters, now, lines, usings);
     }
 
     static string Controller(string n, EntityDefinition e)
@@ -484,6 +550,17 @@ public static class FeatureTemplates
             "Guid" => ":guid",
             _ => "",
         } + "}";
+        // Written in front of GetById's attribute line: it ends with a newline and a blank line.
+        var meEndpoint = e.IdentityLinkProperty is null ? "" : $$"""
+                /// <summary>The signed-in user's own {{e.Name}} record as id and name; 204 when they have none.</summary>
+                [HttpGet("me")]
+                [ProducesResponseType<LookupItem<{{key.ClrType}}>>(StatusCodes.Status200OK)]
+                [ProducesResponseType(StatusCodes.Status204NoContent)]
+                public async Task<ActionResult<LookupItem<{{key.ClrType}}>>> Me(CancellationToken cancellationToken)
+                    => await sender.Send(new GetCurrent{{e.Name}}Query(), cancellationToken) is { } me ? Ok(me) : NoContent();
+
+
+            """;
 
         return $$"""
             {{Header}}
@@ -514,7 +591,7 @@ public static class FeatureTemplates
                 public async Task<ActionResult<IReadOnlyList<LookupItem<{{key.ClrType}}>>>> Lookup([FromQuery] Get{{e.PluralName}}LookupQuery query, CancellationToken cancellationToken)
                     => Ok(await sender.Send(query, cancellationToken));
 
-                [HttpGet("{{route}}")]
+            {{meEndpoint}}    [HttpGet("{{route}}")]
                 [ProducesResponseType<{{e.Name}}Dto>(StatusCodes.Status200OK)]
                 [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
                 public async Task<ActionResult<{{e.Name}}Dto>> GetById({{key.ClrType}} id, CancellationToken cancellationToken)

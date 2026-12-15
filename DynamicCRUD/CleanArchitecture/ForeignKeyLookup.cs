@@ -8,7 +8,9 @@ namespace DynamicCRUD.CleanArchitecture;
 /// <param name="EntityName">The entity it refers to, e.g. Account.</param>
 /// <param name="Resource">That entity's API route, e.g. api/accounts.</param>
 /// <param name="Label">Caption for the dropdown and list column, e.g. "Account".</param>
-public sealed record ForeignKeyLookup(PropertyDefinition Property, string EntityName, string Resource, string Label)
+/// <param name="DefaultsToCurrentUser">An owner column pointing at the user table: a new record starts with the signed-in user.</param>
+public sealed record ForeignKeyLookup(
+    PropertyDefinition Property, string EntityName, string Resource, string Label, bool DefaultsToCurrentUser = false)
 {
     /// <summary>Key type without nullability, e.g. "int".</summary>
     public string KeyType => Property.ClrType;
@@ -18,4 +20,24 @@ public sealed record ForeignKeyLookup(PropertyDefinition Property, string Entity
 
     /// <summary>Field holding id → name for the current list page, e.g. _accountIdNames.</summary>
     public string NamesField => Field + "Names";
+}
+
+/// <summary>
+/// The generated table that lists the application's users, found by its link to the sign-in accounts
+/// (e.g. dbo.User.IdentityId = AspNetUsers.Id). Lets other tables default owners to, and record changes by, the
+/// signed-in user's record.
+/// </summary>
+public sealed record UserTable(string EntityName, string PluralName, string KeyName, string KeyType, string LinkProperty)
+{
+    public string Resource => $"api/{PluralName.ToLowerInvariant()}";
+
+    public static UserTable? From(EntityDefinition e) => e.IdentityLinkProperty is { } link
+        ? new UserTable(e.Name, e.PluralName, e.Key.Name, e.Key.ClrType, link.Name)
+        : null;
+
+    /// <summary>C# that looks up the signed-in user's record key (null when they have none), for a command handler.</summary>
+    public string RecordIdQuery =>
+        $"var userRecordId = currentUser.UserId is {{ }} identityId\n" +
+        $"    ? await context.Set<{EntityName}>().Where(u => u.{LinkProperty} == identityId).Select(u => ({KeyType}?)u.{KeyName}).FirstOrDefaultAsync(cancellationToken)\n" +
+        $"    : null;";
 }

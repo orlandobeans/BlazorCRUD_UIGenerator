@@ -28,9 +28,22 @@ public sealed class EntityDefinition
     /// <summary>Properties a client may change on update (never the key).</summary>
     public IEnumerable<PropertyDefinition> UpdateProperties => Properties.Where(p => !p.IsKey && p.IsWritable);
 
-    public IEnumerable<PropertyDefinition> SearchProperties => Properties.Where(p => p.Searchable && p.IsString);
-    public IEnumerable<PropertyDefinition> SortProperties => Properties.Where(p => p.Sortable && !p.IsKey && p.ClrType != "byte[]");
+    public IEnumerable<PropertyDefinition> SearchProperties => PublicProperties.Where(p => p.Searchable && p.IsString);
+    public IEnumerable<PropertyDefinition> SortProperties => PublicProperties.Where(p => p.Sortable && !p.IsKey && p.ClrType != "byte[]");
     public IEnumerable<PropertyDefinition> ForeignKeyFilters => Properties.Where(p => p.IsForeignKey && !p.IsKey);
+
+    /// <summary>What the API sends and the UI shows: every column except secrets.</summary>
+    public IEnumerable<PropertyDefinition> PublicProperties => Properties.Where(p => !p.IsSensitive);
+
+    /// <summary>Secret columns, kept out of the API (named here so the result can say so).</summary>
+    public IEnumerable<PropertyDefinition> SensitiveProperties => Properties.Where(p => p.IsSensitive);
+
+    /// <summary>
+    /// The column linking a record to its sign-in account (AspNetUsers.Id), e.g. IdentityId. A table with one is a
+    /// user table: other tables' owner dropdowns default to the signed-in user's record, and their "who" columns hold its key.
+    /// </summary>
+    public PropertyDefinition? IdentityLinkProperty =>
+        Properties.FirstOrDefault(p => p.IsString && !p.IsKey && UserTables.IdentityLinkNames.Contains(p.Name, StringComparer.OrdinalIgnoreCase));
 
     /// <summary>The column filled automatically for this role, if the table has one.</summary>
     public PropertyDefinition? AuditProperty(AuditRole role) => Properties.FirstOrDefault(p => p.Audit == role);
@@ -57,7 +70,7 @@ public sealed class EntityDefinition
     {
         get
         {
-            var text = Properties.Where(p => p.IsString && !p.IsKey).ToList();
+            var text = PublicProperties.Where(p => p.IsString && !p.IsKey).ToList();
             PropertyDefinition? Named(string name) =>
                 text.FirstOrDefault(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
 
@@ -133,6 +146,7 @@ public sealed class EntityDefinition
                 Sortable = column.Sort,
                 IsForeignKey = column.ForeignKey,
                 ReferencedTable = column.ForeignKey ? column.ReferencedTable : null,
+                IsSensitive = SensitiveColumns.Is(propertyName),
             });
         }
 
@@ -205,10 +219,13 @@ public sealed class PropertyDefinition
     /// <summary>Set for audit and soft-delete columns, which the API fills itself.</summary>
     public AuditRole Audit { get; init; }
 
+    /// <summary>Holds a secret (password, key, reset code...): kept in the table but never sent by the API.</summary>
+    public bool IsSensitive { get; init; }
+
     public bool IsString => ClrType == "string";
     public bool IsReferenceType => ClrType is "string" or "byte[]";
     public bool IsRowVersion => SqlType is "timestamp" or "rowversion";
-    public bool IsWritable => !IsDatabaseGenerated && !IsReadOnly && !IsRowVersion && Audit == AuditRole.None;
+    public bool IsWritable => !IsDatabaseGenerated && !IsReadOnly && !IsRowVersion && Audit == AuditRole.None && !IsSensitive;
     public bool IsAuditUser => Audit is AuditRole.CreatedBy or AuditRole.ChangedBy or AuditRole.DeletedBy;
     public bool IsDeletionColumn => Audit is AuditRole.IsDeleted or AuditRole.DeletedOn or AuditRole.DeletedBy;
 
@@ -217,7 +234,7 @@ public sealed class PropertyDefinition
         Name = Name, Label = Label, ColumnName = ColumnName, SqlType = SqlType, ClrType = ClrType, IsNullable = IsNullable,
         MaxLength = MaxLength, Precision = Precision, Scale = Scale, IsKey = IsKey, IsDatabaseGenerated = IsDatabaseGenerated,
         IsReadOnly = IsReadOnly, Searchable = Searchable, Sortable = Sortable, IsForeignKey = IsForeignKey,
-        ReferencedTable = ReferencedTable, Audit = role,
+        ReferencedTable = ReferencedTable, IsSensitive = IsSensitive, Audit = role,
     };
 
     /// <summary>Type as written on a property, e.g. "int?" or "string".</summary>
@@ -273,4 +290,31 @@ public static class AuditColumns
             _ => AuditRole.None,
         };
     }
+}
+
+/// <summary>Recognises columns that hold secrets, which the API must never send.</summary>
+public static class SensitiveColumns
+{
+    static readonly string[] Exact =
+        ["ResetCode", "ActivationCode", "VerificationCode", "ConfirmationCode", "AppKey", "ApiKey", "PrivateKey", "SecretKey",
+         "SecurityStamp", "Salt", "PasswordSalt"];
+
+    static readonly string[] Endings = ["Password", "PasswordHash", "Secret", "Token", "ApiKey"];
+
+    public static bool Is(string name) =>
+        Exact.Contains(name, StringComparer.OrdinalIgnoreCase)
+        || Endings.Any(e => name.EndsWith(e, StringComparison.OrdinalIgnoreCase));
+}
+
+/// <summary>Names of the column that links a user record to its sign-in account (AspNetUsers.Id).</summary>
+public static class UserTables
+{
+    public static readonly string[] IdentityLinkNames =
+        ["IdentityId", "IdentityUserId", "AspNetUserId", "AspNetUsersId", "ApplicationUserId", "IdentityUserGuid"];
+
+    /// <summary>Foreign keys that name who is responsible for a record; a new record defaults them to the signed-in user.</summary>
+    public static bool IsOwnerColumn(string name) =>
+        name.StartsWith("Owner", StringComparison.OrdinalIgnoreCase)
+        || name.StartsWith("AssignedTo", StringComparison.OrdinalIgnoreCase)
+        || name.StartsWith("SalesRep", StringComparison.OrdinalIgnoreCase);
 }

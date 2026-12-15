@@ -47,17 +47,19 @@ public static partial class CleanArchitectureGenerator
             .ToList();
 
     static IEnumerable<(string Path, string Content)> FeatureFiles(
-        string solutionName, EntityDefinition entity, bool includeUi, IReadOnlyList<ForeignKeyLookup>? lookups = null) =>
+        string solutionName, EntityDefinition entity, bool includeUi, IReadOnlyList<ForeignKeyLookup>? lookups = null,
+        UserTable? users = null) =>
         includeUi
-            ? FeatureTemplates.All(solutionName, entity).Concat(UiFeatureTemplates.All(solutionName, entity, lookups ?? []))
-            : FeatureTemplates.All(solutionName, entity);
+            ? FeatureTemplates.All(solutionName, entity, users).Concat(UiFeatureTemplates.All(solutionName, entity, lookups ?? []))
+            : FeatureTemplates.All(solutionName, entity, users);
 
     /// <summary>
     /// For each foreign key read from the database, finds the generated table it refers to (by the ToTable call in its
     /// EF configuration), so the UI can offer a dropdown. A key whose table isn't generated yet keeps a plain input,
     /// and a note says what to do.
     /// </summary>
-    static List<ForeignKeyLookup> ResolveLookups(string rootFolder, string solutionName, EntityDefinition entity, List<string> notes)
+    static List<ForeignKeyLookup> ResolveLookups(
+        string rootFolder, string solutionName, EntityDefinition entity, UserTable? users, List<string> notes)
     {
         var lookups = new List<ForeignKeyLookup>();
         var configurations = Path.Combine(rootFolder, "src", $"{solutionName}.Infrastructure", "Persistence", "Configurations");
@@ -88,9 +90,54 @@ public static partial class CleanArchitectureGenerator
                     $"Generate that table, then regenerate {entity.Name}, to get a dropdown.");
                 continue;
             }
-            lookups.Add(new ForeignKeyLookup(property, name, $"api/{plural.ToLowerInvariant()}", LookupLabel(property.Label)));
+            var ownedByUser = users is not null && name == users.EntityName && UserTables.IsOwnerColumn(property.Name);
+            if (ownedByUser && name != entity.Name && !ControllerHas(rootFolder, solutionName, plural, "[HttpGet(\"me\")]"))
+            {
+                notes.Add($"{property.Name} starts with the signed-in user once {name} is regenerated: its API needs the " +
+                    "\"me\" endpoint that this version of the generator adds.");
+            }
+            lookups.Add(new ForeignKeyLookup(property, name, $"api/{plural.ToLowerInvariant()}", LookupLabel(property.Label), ownedByUser));
         }
         return lookups;
+    }
+
+    static bool ControllerHas(string rootFolder, string solutionName, string plural, string text)
+    {
+        var controller = Path.Combine(rootFolder, "src", $"{solutionName}.WebApi", "Controllers", $"{plural}Controller.cs");
+        return File.Exists(controller) && File.ReadAllText(controller).Contains(text, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The solution's user table: the entity being generated when it has a link to the sign-in accounts (IdentityId...),
+    /// else a generated entity with such a property. Null when there is none.
+    /// </summary>
+    static UserTable? FindUserTable(string rootFolder, string solutionName, EntityDefinition entity)
+    {
+        if (UserTable.From(entity) is { } own) return own;
+
+        var entities = Path.Combine(rootFolder, "src", $"{solutionName}.Domain", "Entities");
+        if (!Directory.Exists(entities)) return null;
+        var links = string.Join("|", UserTables.IdentityLinkNames);
+        foreach (var file in Directory.EnumerateFiles(entities, "*.cs").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+        {
+            var name = Path.GetFileNameWithoutExtension(file);
+            if (name == entity.Name) continue; // regenerating a table that used to be the user table: it no longer is
+            var text = File.ReadAllText(file);
+            var link = Regex.Match(text, $@"public string\??\s+(?<name>{links})\s*\{{", RegexOptions.IgnoreCase);
+            if (!link.Success) continue;
+
+            var configuration = Path.Combine(rootFolder, "src", $"{solutionName}.Infrastructure", "Persistence",
+                "Configurations", $"{name}Configuration.cs");
+            var key = File.Exists(configuration)
+                ? Regex.Match(File.ReadAllText(configuration), @"builder\.HasKey\(e => e\.(?<key>\w+)\)")
+                : Match.Empty;
+            if (!key.Success) continue;
+            var keyType = Regex.Match(text, $@"public (?<type>[\w\[\]]+)\??\s+{key.Groups["key"].Value}\s*\{{");
+            if (!keyType.Success || FindPluralName(rootFolder, solutionName, name) is not { } plural) continue;
+
+            return new UserTable(name, plural, key.Groups["key"].Value, keyType.Groups["type"].Value, link.Groups["name"].Value);
+        }
+        return null;
     }
 
     static (string Schema, string Table) SplitTableName(string qualified)
@@ -273,25 +320,50 @@ public static partial class CleanArchitectureGenerator
             }
         }
 
-        if (entity.HasAuditColumns)
+        var users = FindUserTable(rootFolder, solutionName, entity);
+        if (entity.HasAuditColumns || entity.IdentityLinkProperty is not null)
         {
             foreach (var path in AddAuditServices(rootFolder, solutionName, warnings))
             {
                 MarkChanged(path);
             }
-            var unfilled = entity.UnfilledUserColumns.Select(p => p.Name).ToList();
+            // "Who" columns that are neither text nor the user table's key type can't hold the signed-in user.
+            var unfilled = entity.UnfilledUserColumns
+                .Where(p => users is null || p.ClrType != users.KeyType)
+                .Select(p => p.Name)
+                .ToList();
             if (unfilled.Count > 0)
             {
-                notes.Add(unfilled.Count == 1
-                    ? $"{unfilled[0]} isn't text, so it can't hold the signed-in user and isn't filled. " +
-                      "The other audit columns are filled automatically."
-                    : $"{string.Join(", ", unfilled)} aren't text, so they can't hold the signed-in user and aren't filled. " +
-                      "The other audit columns are filled automatically.");
+                var hint = users is null
+                    ? " Generate your users table (one with an IdentityId column linking it to the sign-in accounts), then " +
+                      $"regenerate {entity.Name}, to fill them with the user's record."
+                    : "";
+                notes.Add((unfilled.Count == 1
+                    ? $"{unfilled[0]} isn't text, so it can't hold the signed-in user and isn't filled."
+                    : $"{string.Join(", ", unfilled)} aren't text, so they can't hold the signed-in user and aren't filled.") + hint);
             }
         }
 
-        var lookups = includeUi ? ResolveLookups(rootFolder, solutionName, entity, notes) : [];
-        foreach (var (path, content) in FeatureFiles(solutionName, entity, includeUi, lookups))
+        var secretColumns = entity.SensitiveProperties.Select(p => p.Name).ToList();
+        if (secretColumns.Count > 0)
+        {
+            notes.Add($"{string.Join(", ", secretColumns)} look{(secretColumns.Count == 1 ? "s" : "")} like secrets: kept in the table, " +
+                "but the API never sends or accepts them.");
+            var required = entity.SensitiveProperties.Where(p => !p.IsNullable && !p.IsDatabaseGenerated).Select(p => p.Name).ToList();
+            if (required.Count > 0)
+            {
+                warnings.Add($"{string.Join(", ", required)} can't be empty and the API doesn't set them, so creating a " +
+                    $"{entity.Name} fails unless the database gives them a default.");
+            }
+        }
+        if (entity.IdentityLinkProperty is { } identityLink)
+        {
+            notes.Add($"{entity.Name} is the users table ({identityLink.Name} links it to the sign-in accounts). Regenerate " +
+                "tables with owner columns, or CreatedBy-style columns that hold its key, so they use the signed-in user's record.");
+        }
+
+        var lookups = includeUi ? ResolveLookups(rootFolder, solutionName, entity, users, notes) : [];
+        foreach (var (path, content) in FeatureFiles(solutionName, entity, includeUi, lookups, users))
         {
             var fullPath = Path.Combine(rootFolder, path);
             (File.Exists(fullPath) ? overwritten : created).Add(path);

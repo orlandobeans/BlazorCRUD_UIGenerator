@@ -768,6 +768,109 @@ public sealed class CleanArchitectureGeneratorTests : IDisposable
         Assert.DoesNotContain("DataLabel=\"Is Deleted\"", list);
     }
 
+    // Like Crm's dbo.User: linked to the sign-in accounts by IdentityId, with secrets that must not leave the database.
+    private static EntityDefinition Member() => Entity("Member", "Members", "dbo.Member",
+    [
+        Column("Id", "int", required: true, key: true, identity: true),
+        Column("FirstName", "nvarchar", 100, required: true, filter: true),
+        Column("LastName", "nvarchar", 100, required: true, filter: true),
+        Column("Email", "nvarchar", 200, required: true),
+        Column("IdentityId", "nvarchar", 100),
+        Column("AppSecret", "nvarchar", 200, filter: true),
+        Column("ResetCode", "nvarchar", 60),
+        Column("CreatedBy", "int"),
+    ]);
+
+    // Owned by a member; its "who" columns hold member ids.
+    private static EntityDefinition Deal() => Entity("Deal", "Deals", "dbo.Deal",
+    [
+        Column("Id", "int", required: true, key: true, identity: true),
+        Column("Name", "nvarchar", 100, required: true, filter: true),
+        References(Column("OwnerId", "int", required: true), "dbo.Member"),
+        References(Column("ReviewerId", "int"), "dbo.Member"), // a member, but not the owner
+        Column("CreatedBy", "int"),
+        Column("ChangedBy", "int"),
+    ]);
+
+    [Fact]
+    public void Generate_SecretColumns_NeverReachTheApiOrUi()
+    {
+        var result = GenerateWithUi(Member());
+
+        foreach (var path in new[]
+                 {
+                     "src/Crm.Application/Features/Members/MemberDto.cs",
+                     "src/Crm.Application/Features/Members/MemberMappings.cs",
+                     "src/Crm.Application/Features/Members/Commands/CreateMemberCommand.cs",
+                     "src/Crm.Application/Features/Members/Commands/UpdateMemberCommand.cs",
+                     "src/Crm.Application/Features/Members/Queries/GetMembersQuery.cs",
+                     "src/Crm.WebUI/Models/MemberModel.cs",
+                     "src/Crm.WebUI/Pages/Members/Index.razor",
+                     "src/Crm.WebUI/Pages/Members/MemberDialog.razor",
+                 })
+        {
+            var text = Read(path);
+            Assert.DoesNotContain("AppSecret", text);
+            Assert.DoesNotContain("ResetCode", text);
+        }
+        // Still mapped, so EF keeps them when it saves a member.
+        Assert.Contains("public string? AppSecret { get; set; }", Read("src/Crm.Domain/Entities/Member.cs"));
+        Assert.Contains(result.Notes!, note => note.StartsWith("AppSecret, ResetCode look like secrets"));
+    }
+
+    [Fact]
+    public void Generate_UserTable_HasAMeEndpointAndFillsItsOwnCreatedBy()
+    {
+        var result = CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", Member(), null);
+
+        var query = Read("src/Crm.Application/Features/Members/Queries/GetCurrentMemberQuery.cs");
+        Assert.Contains(".Where(e => e.IdentityId == identityId)", query);
+        Assert.Contains("new LookupItem<int>(e.Id, e.FirstName + \" \" + e.LastName)", query);
+        var controller = Read("src/Crm.WebApi/Controllers/MembersController.cs");
+        Assert.Contains("[HttpGet(\"me\")]", controller);
+        Assert.Contains("is { } me ? Ok(me) : NoContent();", controller);
+        Assert.Contains("CreatedBy = userRecordId,", Read("src/Crm.Application/Features/Members/Commands/CreateMemberCommand.cs"));
+        Assert.Contains("builder.Services.AddScoped<ICurrentUser, HttpCurrentUser>();", Read("src/Crm.WebApi/Program.cs"));
+        Assert.Contains(result.Notes!, note => note.StartsWith("Member is the users table"));
+        Assert.Equal(12, CleanArchitectureGenerator.ExistingFeatureFiles("Crm", _root, Member()).Count); // 11 + GetCurrentMemberQuery
+    }
+
+    [Fact]
+    public void Generate_OwnerColumns_StartWithTheSignedInUser()
+    {
+        var before = GenerateWithUi(Deal());
+        Assert.Contains(before.Notes!, note => note.StartsWith("CreatedBy, ChangedBy aren't text") && note.Contains("users table"));
+        Assert.DoesNotContain("userRecordId", Read("src/Crm.Application/Features/Deals/Commands/CreateDealCommand.cs"));
+
+        GenerateWithUi(Member());
+        var after = GenerateWithUi(Deal());
+
+        var create = Read("src/Crm.Application/Features/Deals/Commands/CreateDealCommand.cs");
+        Assert.Contains("using Microsoft.EntityFrameworkCore;", create);
+        Assert.Contains("context.Set<Member>().Where(u => u.IdentityId == identityId).Select(u => (int?)u.Id)", create);
+        Assert.Contains("CreatedBy = userRecordId,", create);
+        Assert.Contains("ChangedBy = userRecordId,", create);
+        Assert.Contains("entity.ChangedBy = userRecordId;", Read("src/Crm.Application/Features/Deals/Commands/UpdateDealCommand.cs"));
+        Assert.DoesNotContain(after.Notes!, note => note.Contains("aren't text"));
+
+        var dialog = Read("src/Crm.WebUI/Pages/Deals/DealDialog.razor").ReplaceLineEndings("\n");
+        Assert.Contains("if (IsNew)\n        {\n            _ownerId = await CurrentLookupAsync<int>(\"api/members\");\n        }\n        else\n        {", dialog);
+        Assert.DoesNotContain("_reviewerId = await CurrentLookupAsync", dialog);
+        Assert.Contains("async Task<LookupItem<TKey>?> CurrentLookupAsync<TKey>(string resource)", dialog);
+    }
+
+    [Fact]
+    public void Generate_OwnerColumns_AskToRegenerateAUserTableWithoutMeEndpoint()
+    {
+        GenerateWithUi(Member());
+        var controller = Path.Combine(_root, "src/Crm.WebApi/Controllers/MembersController.cs");
+        File.WriteAllText(controller, File.ReadAllText(controller).Replace("[HttpGet(\"me\")]", "")); // as generated before
+
+        var result = GenerateWithUi(Deal());
+
+        Assert.Contains(result.Notes!, note => note.StartsWith("OwnerId starts with the signed-in user once Member is regenerated"));
+    }
+
     [Fact]
     public void Generate_AuditColumns_RegisterServicesInAnExistingProgram()
     {

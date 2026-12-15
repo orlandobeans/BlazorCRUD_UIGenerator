@@ -123,6 +123,18 @@ Columns with the usual audit names are filled by the API and left out of the add
 
 The handlers get the user from `ICurrentUser` (the Application layer) and the time from `TimeProvider`. Both are registered in the WebApi `Program.cs`; an older solution has them added the first time a table with audit columns is generated.
 
+### Users table, owners and secrets
+
+A table with a column linking each row to a sign-in account (`IdentityId`, `IdentityUserId`, `AspNetUserId` or `ApplicationUserId`, holding `AspNetUsers.Id`) is the users table. Generate it like any other table; then:
+
+* Its API gets `GET api/<plural>/me`: the signed-in user's own record as `{ id, name }`, or 204 when they have none.
+* In other tables, a foreign key to it named `Owner...`, `AssignedTo...` or `SalesRep...` starts with the signed-in user's record when adding a record (it can still be changed).
+* "Who" audit columns (`CreatedBy`, `ChangedBy`, `DeletedBy`) whose type matches its key are filled with the signed-in user's record key.
+
+Generate the users table first, then (re)generate the tables that refer to it; the result says when one needs regenerating.
+
+Columns named like secrets (`...Password`, `...PasswordHash`, `...Secret`, `...Token`, `...ApiKey`, `AppKey`, `ResetCode`, `ActivationCode`, `Salt`, `SecurityStamp`...) stay mapped, so saving a record keeps them, but they are left out of the DTOs, commands, search, sorting and the UI: the API never sends or accepts them.
+
 ### Authentication (optional)
 
 `IncludeAuth` (the *Add authentication* checkbox) adds sign-in to the API and, when it is generated, the UI:
