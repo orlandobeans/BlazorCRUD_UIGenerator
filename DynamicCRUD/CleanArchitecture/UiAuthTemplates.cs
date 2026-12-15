@@ -16,6 +16,9 @@ public static class UiAuthTemplates
         yield return ($"{web}/Auth/JwtAuthenticationStateProvider.cs", JwtAuthenticationStateProvider(n));
         yield return ($"{web}/Auth/AuthTokenHandler.cs", AuthTokenHandler(n));
 
+        yield return (AppRolesPath(n), AppRoles(n));
+        yield return ($"{web}/Pages/Admin/UserRoles.razor", UserRolesPage());
+
         yield return ($"{web}/Pages/_Imports.razor", PagesImports(n));
         yield return ($"{web}/Pages/Account/Login.razor", Login());
         yield return ($"{web}/Pages/Account/Register.razor", Register());
@@ -374,6 +377,176 @@ public static class UiAuthTemplates
         }
 
         """;
+
+    /// <summary>Present once the UI hides what the user's roles don't allow; list pages then use it.</summary>
+    public static string AppRolesPath(string n) => $"{UiSolutionTemplates.ProjectFolder(n)}/Auth/AppRoles.cs";
+
+    static string AppRoles(string n) => $$"""
+        using System.Security.Claims;
+
+        namespace {{n}}.WebUI.Auth;
+
+        /// <summary>
+        /// Who may change what, as the API's src/{{n}}.WebApi/Infrastructure/AppRoles.cs decides; used here only to hide
+        /// buttons the API would refuse. Keep the two in step. A list is roles separated by commas.
+        /// </summary>
+        public static class AppRoles
+        {
+            public const string Admin = "Admin";
+            public const string Editor = "Editor";
+
+            /// <summary>May add and edit records.</summary>
+            public const string Editors = Admin + "," + Editor;
+
+            /// <summary>May delete records.</summary>
+            public const string Deleters = Admin;
+
+            /// <summary>May change the users table and assign roles (the Users and roles page).</summary>
+            public const string UserManagers = Admin;
+
+            /// <summary>Whether the user has any of the roles in the list.</summary>
+            public static bool IsIn(ClaimsPrincipal user, string roles) =>
+                roles.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).Any(user.IsInRole);
+        }
+
+        """;
+
+    static string UserRolesPage() => """
+        @page "/admin/users"
+        @attribute [Authorize(Roles = AppRoles.UserManagers)]
+        @inject HttpClient Http
+        @inject ISnackbar Snackbar
+
+        <PageTitle>Users and roles</PageTitle>
+
+        <MudContainer MaxWidth="MaxWidth.Large" Class="mt-4">
+            <div class="mb-6">
+                <MudText Typo="Typo.h4" Class="font-semibold">Users and roles</MudText>
+                <MudText Typo="Typo.body1" Class="text-muted">
+                    Everyone signed in can view. Editors can also add and edit; admins can also delete, change users and
+                    assign roles here. A change applies when that person's sign-in next refreshes (within 15 minutes).
+                </MudText>
+            </div>
+
+            <MudCard Class="pa-4">
+                <MudTextField T="string" Value="_search" ValueChanged="OnSearchChanged" Placeholder="Search by email or user name"
+                              Adornment="Adornment.Start" AdornmentIcon="@Icons.Material.Filled.Search" IconSize="Size.Medium"
+                              DebounceInterval="300" Immediate="true" Clearable="true" Class="mb-4" />
+                <MudTable Items="_users" T="AccountRoles" Dense="true" Hover="true" Elevation="0" Loading="_loading">
+                    <HeaderContent>
+                        <MudTh>User name</MudTh>
+                        <MudTh>Email</MudTh>
+                        @foreach (var role in _roles)
+                        {
+                            <MudTh Style="text-align: center;">@role</MudTh>
+                        }
+                    </HeaderContent>
+                    <RowTemplate>
+                        <MudTd DataLabel="User name">@context.UserName</MudTd>
+                        <MudTd DataLabel="Email">@context.Email</MudTd>
+                        @foreach (var role in _roles)
+                        {
+                            <MudTd DataLabel="@role" Style="text-align: center;">
+                                <MudCheckBox T="bool" Value="@context.Roles.Contains(role)" Disabled="_saving"
+                                             ValueChanged="@(value => SetRoleAsync(context, role, value))" />
+                            </MudTd>
+                        }
+                    </RowTemplate>
+                    <NoRecordsContent>
+                        <MudText>No accounts found.</MudText>
+                    </NoRecordsContent>
+                </MudTable>
+            </MudCard>
+        </MudContainer>
+
+        @code {
+            sealed record AccountRoles(string Id, string? UserName, string? Email, List<string> Roles);
+
+            List<AccountRoles> _users = [];
+            List<string> _roles = [];
+            string? _search;
+            bool _loading = true;
+            bool _saving;
+
+            protected override async Task OnInitializedAsync()
+            {
+                try
+                {
+                    _roles = await Http.GetFromJsonAsync<List<string>>("api/admin/users/roles") ?? [];
+                }
+                catch (HttpRequestException exception)
+                {
+                    Snackbar.Add($"Error loading roles: {exception.Message}", Severity.Error);
+                }
+                await LoadAsync();
+            }
+
+            async Task OnSearchChanged(string? text)
+            {
+                _search = string.IsNullOrWhiteSpace(text) ? null : text.Trim();
+                await LoadAsync();
+            }
+
+            async Task LoadAsync()
+            {
+                _loading = true;
+                try
+                {
+                    var url = _search is null ? "api/admin/users" : $"api/admin/users?search={Uri.EscapeDataString(_search)}";
+                    _users = await Http.GetFromJsonAsync<List<AccountRoles>>(url) ?? [];
+                }
+                catch (HttpRequestException exception)
+                {
+                    Snackbar.Add($"Error loading accounts: {exception.Message}", Severity.Error);
+                }
+                finally
+                {
+                    _loading = false;
+                }
+            }
+
+            async Task SetRoleAsync(AccountRoles user, string role, bool value)
+            {
+                var roles = value
+                    ? user.Roles.Append(role).Distinct().ToList()
+                    : user.Roles.Where(r => r != role).ToList();
+                _saving = true;
+                try
+                {
+                    using var response = await Http.PutAsJsonAsync($"api/admin/users/{Uri.EscapeDataString(user.Id)}/roles", new { Roles = roles });
+                    if (!response.IsSuccessStatusCode)
+                    {
+                        Snackbar.Add((await ApiException.FromResponseAsync(response, CancellationToken.None)).Summary, Severity.Error);
+                        return;
+                    }
+                    user.Roles.Clear();
+                    user.Roles.AddRange(roles);
+                    Snackbar.Add($"{user.Email ?? user.UserName}: {(value ? "added to" : "removed from")} {role}.", Severity.Success);
+                }
+                catch (HttpRequestException exception)
+                {
+                    Snackbar.Add($"Error saving roles: {exception.Message}", Severity.Error);
+                }
+                finally
+                {
+                    _saving = false;
+                }
+            }
+        }
+
+        """;
+
+    /// <summary>Present in the sidebar once it links to the Users and roles page.</summary>
+    public const string SidebarRolesMarker = "admin/users";
+
+    /// <summary>The sidebar line the Users and roles link goes in front of (the API reference link).</summary>
+    public const string SidebarRolesAnchor = "<SidebarLink Href=\"@Api.Url(\"scalar\")\"";
+
+    /// <summary>The sidebar link to the Users and roles page, shown to user managers only, indented like the anchor line.</summary>
+    public static string SidebarRolesLink(string n, string indent) =>
+        $"{indent}<Microsoft.AspNetCore.Components.Authorization.AuthorizeView Roles=\"@{n}.WebUI.Auth.AppRoles.UserManagers\">\n" +
+        $"{indent}    <SidebarLink Href=\"admin/users\" Icon=\"ki-people\">Users and roles</SidebarLink>\n" +
+        $"{indent}</Microsoft.AspNetCore.Components.Authorization.AuthorizeView>\n";
 
     static string PagesImports(string n) => $$"""
         @* Every page needs a signed-in user. Pages that don't (sign-in, register) add [AllowAnonymous]. *@

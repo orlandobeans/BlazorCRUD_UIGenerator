@@ -27,7 +27,143 @@ public static class AuthTemplates
 
         yield return ($"src/{n}.WebApi/Controllers/AuthController.cs", AuthController(n));
         yield return ($"src/{n}.WebApi/Infrastructure/BearerSecuritySchemeTransformer.cs", BearerSecuritySchemeTransformer(n));
+        yield return (AppRolesPath(n), AppRoles(n));
+        yield return ($"src/{n}.WebApi/Controllers/UserRolesController.cs", UserRolesController(n));
     }
+
+    /// <summary>Present once roles guard the API; generated controllers then use its constants.</summary>
+    public static string AppRolesPath(string n) => $"src/{n}.WebApi/Infrastructure/AppRoles.cs";
+
+    static string AppRoles(string n) => $$"""
+        namespace {{n}}.WebApi.Infrastructure;
+
+        /// <summary>
+        /// Who may change what. Reading needs only a signed-in user (Program.cs); the generated controllers use these lists
+        /// on their add, edit and delete endpoints. Change them here, and in the WebUI's Auth/AppRoles.cs, which hides
+        /// the buttons the API would refuse. A list is roles separated by commas.
+        /// </summary>
+        public static class AppRoles
+        {
+            public const string Admin = "{{AdminRole}}";
+            public const string Editor = "Editor";
+
+            /// <summary>May add and edit records.</summary>
+            public const string Editors = Admin + "," + Editor;
+
+            /// <summary>May delete records.</summary>
+            public const string Deleters = Admin;
+
+            /// <summary>May change the users table and assign roles (the Users and roles page).</summary>
+            public const string UserManagers = Admin;
+
+            /// <summary>Roles offered on the Users and roles page. Other roles a user has are left alone.</summary>
+            public static readonly IReadOnlyList<string> Assignable = [Admin, Editor];
+        }
+
+        """;
+
+    static string UserRolesController(string n) => $$"""
+        using System.Security.Claims;
+        using {{n}}.Infrastructure.Identity;
+        using {{n}}.WebApi.Infrastructure;
+        using Microsoft.AspNetCore.Authorization;
+        using Microsoft.AspNetCore.Identity;
+        using Microsoft.AspNetCore.Mvc;
+        using Microsoft.EntityFrameworkCore;
+
+        namespace {{n}}.WebApi.Controllers;
+
+        /// <summary>Lists sign-in accounts and assigns their roles. Admins only (AppRoles.UserManagers).</summary>
+        [ApiController]
+        [Route("api/admin/users")]
+        [Authorize(Roles = AppRoles.UserManagers)]
+        public sealed class UserRolesController(UserManager<ApplicationUser> users, RoleManager<IdentityRole> roles) : ControllerBase
+        {
+            public sealed record UserRoles(string Id, string? UserName, string? Email, IReadOnlyList<string> Roles);
+            public sealed record RolesUpdate(IReadOnlyList<string> Roles);
+
+            /// <summary>The roles that can be assigned.</summary>
+            [HttpGet("roles")]
+            public IReadOnlyList<string> Assignable() => AppRoles.Assignable;
+
+            /// <summary>Accounts (up to 200, by email) with their roles; ?search= matches the email or user name.</summary>
+            [HttpGet]
+            public async Task<IReadOnlyList<UserRoles>> GetAll(string? search, CancellationToken cancellationToken)
+            {
+                var query = users.Users.AsNoTracking();
+                if (!string.IsNullOrWhiteSpace(search))
+                {
+                    var text = search.Trim();
+                    query = query.Where(u => (u.Email != null && u.Email.Contains(text)) || (u.UserName != null && u.UserName.Contains(text)));
+                }
+
+                var accounts = await query.OrderBy(u => u.Email).ThenBy(u => u.UserName).Take(200).ToListAsync(cancellationToken);
+                var result = new List<UserRoles>(accounts.Count);
+                foreach (var account in accounts)
+                {
+                    var assigned = await users.GetRolesAsync(account);
+                    result.Add(new UserRoles(account.Id, account.UserName, account.Email, assigned.Order().ToList()));
+                }
+                return result;
+            }
+
+            /// <summary>
+            /// Sets which of the assignable roles an account has. Takes effect when its access token is next refreshed
+            /// (within 15 minutes) or at its next sign-in.
+            /// </summary>
+            [HttpPut("{id}/roles")]
+            [ProducesResponseType(StatusCodes.Status204NoContent)]
+            [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
+            [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
+            public async Task<IActionResult> SetRoles(string id, RolesUpdate update)
+            {
+                var account = await users.FindByIdAsync(id);
+                if (account is null)
+                {
+                    return Problem(statusCode: StatusCodes.Status404NotFound, title: "There is no such account.");
+                }
+
+                var unknown = update.Roles.Where(r => !AppRoles.Assignable.Contains(r, StringComparer.OrdinalIgnoreCase)).ToList();
+                if (unknown.Count > 0)
+                {
+                    return Problem(statusCode: StatusCodes.Status400BadRequest, title: $"Unknown role: {string.Join(", ", unknown)}.");
+                }
+                var wanted = AppRoles.Assignable.Where(r => update.Roles.Contains(r, StringComparer.OrdinalIgnoreCase)).ToList();
+
+                var signedInId = User.FindFirstValue("sub") ?? User.FindFirstValue(ClaimTypes.NameIdentifier);
+                if (account.Id == signedInId && !wanted.Contains(AppRoles.Admin))
+                {
+                    return Problem(statusCode: StatusCodes.Status400BadRequest,
+                        title: "You can't remove your own Admin role. Ask another admin to do it.");
+                }
+
+                foreach (var role in wanted)
+                {
+                    if (!await roles.RoleExistsAsync(role))
+                    {
+                        await roles.CreateAsync(new IdentityRole(role));
+                    }
+                }
+
+                var current = await users.GetRolesAsync(account);
+                var remove = current.Where(r => AppRoles.Assignable.Contains(r) && !wanted.Contains(r)).ToList();
+                var add = wanted.Where(r => !current.Contains(r)).ToList();
+                var result = IdentityResult.Success;
+                if (remove.Count > 0)
+                {
+                    result = await users.RemoveFromRolesAsync(account, remove);
+                }
+                if (result.Succeeded && add.Count > 0)
+                {
+                    result = await users.AddToRolesAsync(account, add);
+                }
+                return result.Succeeded
+                    ? NoContent()
+                    : Problem(statusCode: StatusCodes.Status400BadRequest, title: string.Join(" ", result.Errors.Select(e => e.Description)));
+            }
+        }
+
+        """;
 
     /// <summary>Items added to the Infrastructure project for Identity, JWT bearer and the external providers.</summary>
     public static string InfrastructureItems() => $"""
@@ -99,6 +235,21 @@ public static class AuthTemplates
         The external providers' redirect URIs are `http://localhost:5080/signin-google` and
         `http://localhost:5080/signin-microsoft` (use your real host in production). A Google or Microsoft account whose email
         already belongs to a local account is not linked automatically; that user signs in with their password.
+
+        ### Roles
+
+        Anyone signed in can view. `src/{{n}}.WebApi/Infrastructure/AppRoles.cs` decides who may change things, and the
+        generated controllers use it on their add, edit and delete endpoints:
+
+        | Role | May |
+        |---|---|
+        | (none) | View everything. New and existing accounts start here. |
+        | `Editor` | Also add and edit records. |
+        | `Admin` | Also delete records, change the users table and assign roles. |
+
+        Admins assign roles on the UI's *Users and roles* page (`/admin/users`, `api/admin/users`); nobody gets one
+        automatically. A change applies when that person's access token is next refreshed. The UI hides buttons the API would
+        refuse using `src/{{n}}.WebUI/Auth/AppRoles.cs`; keep the two files in step when you change them.
 
         Notes:
 

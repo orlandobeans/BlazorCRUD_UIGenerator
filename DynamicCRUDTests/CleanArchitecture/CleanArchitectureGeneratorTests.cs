@@ -467,6 +467,55 @@ public sealed class CleanArchitectureGeneratorTests : IDisposable
         Assert.Contains(result.Notes!, note => note.Contains("admin@crm.local"));
     }
 
+
+    [Fact]
+    public void Generate_WithAuth_GuardsChangesByRole()
+    {
+        var result = GenerateWithUiAndAuth();
+        GenerateWithUiAndAuth();
+
+        Assert.Contains("src/Crm.WebApi/Infrastructure/AppRoles.cs", result.Created);
+        Assert.Contains("src/Crm.WebApi/Controllers/UserRolesController.cs", result.Created);
+        Assert.Contains("src/Crm.WebUI/Auth/AppRoles.cs", result.Created);
+        Assert.Contains("src/Crm.WebUI/Pages/Admin/UserRoles.razor", result.Created);
+
+        var controller = Read("src/Crm.WebApi/Controllers/ContactsController.cs");
+        Assert.Contains("[HttpPost]\n    [Authorize(Roles = AppRoles.Editors)]", controller.ReplaceLineEndings("\n"));
+        Assert.Contains("[Authorize(Roles = AppRoles.Deleters)]", controller);
+        Assert.Equal(2, Count(controller, "AppRoles.Editors"));
+        Assert.DoesNotContain("[HttpGet]\n    [Authorize", controller.ReplaceLineEndings("\n"));
+
+        var page = Read("src/Crm.WebUI/Pages/Contacts/Index.razor");
+        Assert.Equal(2, Count(page, "<AuthorizeView Roles=\"@AppRoles.Editors\" Context=\"auth\">"));
+        Assert.Equal(1, Count(page, "<AuthorizeView Roles=\"@AppRoles.Deleters\" Context=\"auth\">"));
+
+        var sidebar = Read("src/Crm.WebUI/Shared/Sidebar.razor");
+        Assert.Equal(1, Count(sidebar, "Href=\"admin/users\""));
+        Assert.True(sidebar.IndexOf("admin/users") < sidebar.IndexOf("API reference"));
+    }
+
+    [Fact]
+    public void Generate_WithAuth_OnlyUserManagersChangeTheUsersTable()
+    {
+        CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", Member(), null,
+            includeUi: true, uiTemplateFolder: CreateUiTemplate(), includeAuth: true);
+
+        var controller = Read("src/Crm.WebApi/Controllers/MembersController.cs");
+        Assert.Equal(3, Count(controller, "[Authorize(Roles = AppRoles.UserManagers)]"));
+        Assert.DoesNotContain("AppRoles.Editors", controller);
+        Assert.Equal(3, Count(Read("src/Crm.WebUI/Pages/Members/Index.razor"), "AppRoles.UserManagers"));
+    }
+
+    [Fact]
+    public void Generate_WithoutAuth_HasNoRoleGuards()
+    {
+        GenerateWithUi();
+
+        Assert.DoesNotContain("Authorize", Read("src/Crm.WebApi/Controllers/ContactsController.cs"));
+        Assert.DoesNotContain("AuthorizeView", Read("src/Crm.WebUI/Pages/Contacts/Index.razor"));
+        Assert.DoesNotContain("admin/users", Read("src/Crm.WebUI/Shared/Sidebar.razor"));
+        Assert.False(File.Exists(Path.Combine(_root, "src/Crm.WebApi/Infrastructure/AppRoles.cs")));
+    }
     [Fact]
     public void Generate_WithAuth_OnExistingUiSolution_UpgradesUnchangedFilesOnce()
     {

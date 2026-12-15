@@ -48,10 +48,11 @@ public static partial class CleanArchitectureGenerator
 
     static IEnumerable<(string Path, string Content)> FeatureFiles(
         string solutionName, EntityDefinition entity, bool includeUi, IReadOnlyList<ForeignKeyLookup>? lookups = null,
-        UserTable? users = null) =>
+        UserTable? users = null, bool apiRoles = false, bool uiRoles = false) =>
         includeUi
-            ? FeatureTemplates.All(solutionName, entity, users).Concat(UiFeatureTemplates.All(solutionName, entity, lookups ?? []))
-            : FeatureTemplates.All(solutionName, entity, users);
+            ? FeatureTemplates.All(solutionName, entity, users, apiRoles)
+                .Concat(UiFeatureTemplates.All(solutionName, entity, lookups ?? [], uiRoles))
+            : FeatureTemplates.All(solutionName, entity, users, apiRoles);
 
     /// <summary>
     /// For each foreign key read from the database, finds the generated table it refers to (by the ToTable call in its
@@ -286,6 +287,11 @@ public static partial class CleanArchitectureGenerator
             {
                 MarkChanged("README.md");
             }
+
+            if (includeUi && AddUserRolesLink(rootFolder, solutionName, warnings) is { } sidebar)
+            {
+                MarkChanged(sidebar);
+            }
         }
 
         var secrets = new Dictionary<string, string>();
@@ -363,7 +369,11 @@ public static partial class CleanArchitectureGenerator
         }
 
         var lookups = includeUi ? ResolveLookups(rootFolder, solutionName, entity, users, notes) : [];
-        foreach (var (path, content) in FeatureFiles(solutionName, entity, includeUi, lookups, users))
+        // Roles guard the API (and the UI hides what they don't allow) once their AppRoles files exist: generated with
+        // authentication, so also in solutions that had it before roles.
+        var apiRoles = File.Exists(Path.Combine(rootFolder, AuthTemplates.AppRolesPath(solutionName)));
+        var uiRoles = includeUi && File.Exists(Path.Combine(rootFolder, UiAuthTemplates.AppRolesPath(solutionName)));
+        foreach (var (path, content) in FeatureFiles(solutionName, entity, includeUi, lookups, users, apiRoles, uiRoles))
         {
             var fullPath = Path.Combine(rootFolder, path);
             (File.Exists(fullPath) ? overwritten : created).Add(path);
@@ -380,6 +390,32 @@ public static partial class CleanArchitectureGenerator
                 overwritten.Add(path);
             }
         }
+    }
+
+    /// <summary>
+    /// Adds the Users and roles link (admins only) to the sidebar, in front of the API reference link. Returns the
+    /// sidebar's path when it changed.
+    /// </summary>
+    static string? AddUserRolesLink(string rootFolder, string solutionName, List<string> warnings)
+    {
+        var sidebarPath = $"{UiSolutionTemplates.ProjectFolder(solutionName)}/Shared/Sidebar.razor";
+        var sidebarFile = Path.Combine(rootFolder, sidebarPath);
+        if (!File.Exists(sidebarFile)) return null;
+        var sidebar = File.ReadAllText(sidebarFile);
+        if (sidebar.Contains(UiAuthTemplates.SidebarRolesMarker, StringComparison.Ordinal)) return null;
+
+        var at = sidebar.IndexOf(UiAuthTemplates.SidebarRolesAnchor, StringComparison.Ordinal);
+        if (at < 0)
+        {
+            warnings.Add($"{sidebarPath}: add a link to admin/users (the Users and roles page) for admins.");
+            return null;
+        }
+        var lineStart = sidebar.LastIndexOf('\n', at) + 1;
+        var indent = sidebar[lineStart..at];
+        if (indent.Any(c => !char.IsWhiteSpace(c))) indent = "";
+        sidebar = sidebar.Insert(lineStart, UiAuthTemplates.SidebarRolesLink(solutionName, indent));
+        File.WriteAllText(sidebarFile, sidebar.ReplaceLineEndings());
+        return sidebarPath;
     }
 
     /// <summary>

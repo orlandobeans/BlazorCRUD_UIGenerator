@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text.RegularExpressions;
 
 namespace DynamicCRUD.CleanArchitecture;
 
@@ -13,13 +14,16 @@ public static class UiFeatureTemplates
     const int MaxListColumns = 8;
 
     /// <param name="lookups">Foreign keys whose table is generated: dropdowns in the dialog, names in the list.</param>
-    public static IEnumerable<(string Path, string Content)> All(string n, EntityDefinition e, IReadOnlyList<ForeignKeyLookup>? lookups = null)
+    /// <param name="secured">The UI has roles (Auth/AppRoles.cs): buttons the signed-in user's roles don't allow are hidden.</param>
+    public static IEnumerable<(string Path, string Content)> All(
+        string n, EntityDefinition e, IReadOnlyList<ForeignKeyLookup>? lookups = null, bool secured = false)
     {
         var web = UiSolutionTemplates.ProjectFolder(n);
         lookups ??= [];
         yield return ($"{web}/Models/{e.Name}Model.cs", Model(n, e));
         yield return ($"{web}/ApiClients/{e.Name}ApiClient.cs", ApiClient(n, e));
-        yield return ($"{web}/Pages/{e.PluralName}/Index.razor", IndexPage(e, lookups));
+        var index = IndexPage(e, lookups);
+        yield return ($"{web}/Pages/{e.PluralName}/Index.razor", secured ? GuardButtons(e, index) : index);
         yield return ($"{web}/Pages/{e.PluralName}/{e.Name}Dialog.razor", Dialog(e, lookups));
     }
 
@@ -77,6 +81,30 @@ public static class UiFeatureTemplates
             : CrudApiClient<{{e.Name}}Model, {{e.Key.ClrType}}>(http, "api/{{e.RouteSegment}}");
 
         """;
+
+    /// <summary>
+    /// Wraps the list page's New, Edit and Delete buttons in AuthorizeView, so people only see what the API's roles let
+    /// them do. The users table needs a user manager for all three.
+    /// </summary>
+    static string GuardButtons(EntityDefinition e, string page)
+    {
+        var isUsers = e.IdentityLinkProperty is not null;
+        var editors = isUsers ? "AppRoles.UserManagers" : "AppRoles.Editors";
+        var deleters = isUsers ? "AppRoles.UserManagers" : "AppRoles.Deleters";
+
+        string Wrap(Match m, string roles)
+        {
+            var indent = m.Groups["indent"].Value;
+            var body = string.Join("\n", m.Value.Split('\n').Select(l => "    " + l));
+            return $"{indent}<AuthorizeView Roles=\"@{roles}\" Context=\"auth\">\n{body}\n{indent}</AuthorizeView>";
+        }
+
+        page = Regex.Replace(page, @"(?<indent>[ ]*)<MudButton Variant=""Variant\.Filled""[\s\S]*?</MudButton>",
+            m => Wrap(m, editors));
+        page = Regex.Replace(page, @"(?<indent>[ ]*)<MudIconButton [^\n]*title=""Edit""[^\n]*/>", m => Wrap(m, editors));
+        page = Regex.Replace(page, @"(?<indent>[ ]*)<MudIconButton [^\n]*title=""Delete""[^\n]*/>", m => Wrap(m, deleters));
+        return page;
+    }
 
     static string IndexPage(EntityDefinition e, IReadOnlyList<ForeignKeyLookup> lookups)
     {
