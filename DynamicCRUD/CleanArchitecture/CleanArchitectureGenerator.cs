@@ -49,10 +49,11 @@ public static partial class CleanArchitectureGenerator
     static IEnumerable<(string Path, string Content)> FeatureFiles(
         string solutionName, EntityDefinition entity, bool includeUi, IReadOnlyList<ForeignKeyLookup>? lookups = null,
         UserTable? users = null, bool apiRoles = false, bool uiRoles = false) =>
-        includeUi
+        (includeUi
             ? FeatureTemplates.All(solutionName, entity, users, apiRoles)
                 .Concat(UiFeatureTemplates.All(solutionName, entity, lookups ?? [], uiRoles))
-            : FeatureTemplates.All(solutionName, entity, users, apiRoles);
+            : FeatureTemplates.All(solutionName, entity, users, apiRoles))
+        .Append((TestTemplates.FeatureTestsPath(solutionName, entity), TestTemplates.FeatureTests(solutionName, entity)));
 
     /// <summary>
     /// For each foreign key read from the database, finds the generated table it refers to (by the ToTable call in its
@@ -257,7 +258,8 @@ public static partial class CleanArchitectureGenerator
         var userSecretsId = Guid.NewGuid().ToString();
         var isNewUi = !File.Exists(Path.Combine(rootFolder, UiSolutionTemplates.ProjectPath(solutionName)));
 
-        var solutionFiles = SolutionTemplates.All(solutionName, dbContextName, userSecretsId, includeUi);
+        var solutionFiles = SolutionTemplates.All(solutionName, dbContextName, userSecretsId, includeUi)
+            .Concat(TestTemplates.SolutionFiles(solutionName, dbContextName));
         if (includeUi)
         {
             // A new UI is written with sign-in already in place; an existing one is upgraded below.
@@ -281,6 +283,15 @@ public static partial class CleanArchitectureGenerator
             }
             Write(fullPath, content);
             created.Add(path);
+        }
+
+        if (AddTestsToSolution(rootFolder, solutionName))
+        {
+            MarkChanged($"{solutionName}.slnx"); // the solution existed before it had a tests project
+            if (AppendToReadme(rootFolder, "## Tests", SolutionTemplates.ReadmeTests(solutionName)))
+            {
+                MarkChanged("README.md");
+            }
         }
 
         if (uiTemplate is not null)
@@ -687,6 +698,27 @@ public static partial class CleanArchitectureGenerator
         if (insertAt < 0) insertAt = solution.IndexOf("</Solution>", StringComparison.Ordinal);
         if (insertAt < 0) return false;
         File.WriteAllText(solutionPath, solution.Insert(insertAt, line));
+        return true;
+    }
+
+    /// <summary>
+    /// Lists the tests project in the .slnx, in a /tests/ folder, if it is not listed yet (solutions generated before
+    /// there was one). Returns true when the file was changed.
+    /// </summary>
+    static bool AddTestsToSolution(string rootFolder, string solutionName)
+    {
+        var solutionPath = Path.Combine(rootFolder, $"{solutionName}.slnx");
+        if (!File.Exists(solutionPath)) return false;
+        var solution = File.ReadAllText(solutionPath);
+        var projectPath = TestTemplates.ProjectPath(solutionName);
+        if (solution.Contains($"\"{projectPath}\"", StringComparison.OrdinalIgnoreCase)) return false;
+
+        var end = solution.LastIndexOf("</Solution>", StringComparison.Ordinal);
+        if (end < 0) return false;
+        var folder = "  <Folder Name=\"/tests/\">\n" +
+                     $"    {SolutionTemplates.SolutionProjectLine(projectPath)}\n" +
+                     "  </Folder>\n";
+        File.WriteAllText(solutionPath, solution.Insert(end, folder).ReplaceLineEndings());
         return true;
     }
 

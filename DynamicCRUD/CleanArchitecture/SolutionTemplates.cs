@@ -20,7 +20,7 @@ public static class SolutionTemplates
         yield return ($"{n}.slnx", Solution(n, includeUi));
         yield return ("Directory.Build.props", DirectoryBuildProps());
         yield return (".gitignore", GitIgnore());
-        yield return ("README.md", Readme(n, includeUi));
+        yield return ("README.md", Readme(n, includeUi) + ReadmeTests(n));
 
         yield return ($"src/{n}.Domain/{n}.Domain.csproj", DomainProject());
 
@@ -56,6 +56,9 @@ public static class SolutionTemplates
             <Project Path="src/{n}.Infrastructure/{n}.Infrastructure.csproj" />
             <Project Path="src/{n}.WebApi/{n}.WebApi.csproj" />{(includeUi ? $"\n    {SolutionProjectLine(UiSolutionTemplates.ProjectPath(n))}" : "")}
           </Folder>
+          <Folder Name="/tests/">
+            {SolutionProjectLine(TestTemplates.ProjectPath(n))}
+          </Folder>
         </Solution>
 
         """;
@@ -82,6 +85,26 @@ public static class SolutionTemplates
         """;
 
     static string Readme(string n, bool includeUi) => Readme(n) + (includeUi ? ReadmeUi(n) : "");
+
+    public static string ReadmeTests(string n) => $$"""
+
+        ## Tests
+
+        `tests/{{n}}.Application.Tests` runs each table's commands and queries the way the API does (MediatR, validation,
+        the real DbContext with its mappings and query filters) on EF Core's in-memory database, with a fixed signed-in
+        user and clock (`Common/TestHost.cs`). Each table gets `Features/<Plural>/<Entity>FeatureTests.cs`: create and
+        read back, paging, not found, update, refusing a stale update (tables with rowversion or ChangedOn), validation
+        and delete (soft or hard). That file is overwritten when the table is regenerated; put your own tests in other
+        files.
+
+        ```bash
+        dotnet test
+        ```
+
+        The in-memory database doesn't enforce foreign keys, unique indexes, column sizes or SQL defaults, so these tests
+        don't replace running against SQL Server.
+
+        """;
 
     public static string ReadmeUi(string n) => $$"""
 

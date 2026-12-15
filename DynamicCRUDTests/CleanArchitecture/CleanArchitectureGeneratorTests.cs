@@ -155,7 +155,7 @@ public sealed class CleanArchitectureGeneratorTests : IDisposable
         CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", Contact(), null);
 
         var existing = CleanArchitectureGenerator.ExistingFeatureFiles("Crm", _root, Contact());
-        Assert.Equal(11, existing.Count);
+        Assert.Equal(12, existing.Count); // including the table's test class
         Assert.DoesNotContain("src/Crm.WebApi/Program.cs", existing);
     }
 
@@ -254,7 +254,7 @@ public sealed class CleanArchitectureGeneratorTests : IDisposable
         var program = Read("src/Crm.WebApi/Program.cs");
         Assert.Contains("app.UseBlazorFrameworkFiles();", program);
         Assert.Contains("app.MapFallbackToFile(\"index.html\");", program);
-        Assert.Equal(15, CleanArchitectureGenerator.ExistingFeatureFiles("Crm", _root, Contact(), includeUi: true).Count);
+        Assert.Equal(16, CleanArchitectureGenerator.ExistingFeatureFiles("Crm", _root, Contact(), includeUi: true).Count);
     }
 
     [Fact]
@@ -672,6 +672,60 @@ public sealed class CleanArchitectureGeneratorTests : IDisposable
         Assert.True(handler.IndexOf("ConflictException conflict") < handler.IndexOf("NotFoundException notFound"));
     }
 
+    [Fact]
+    public void Generate_NewSolution_HasATestsProjectWithEachTablesTests()
+    {
+        var result = CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", Entity("Region", "Regions", "dbo.Region",
+        [
+            Column("Id", "int", required: true, key: true, identity: true),
+            Column("Name", "nvarchar", 100, required: true),
+            Column("ChangedOn", "datetime2", 8, required: true),
+            Column("IsDeleted", "bit", 1, required: true),
+        ]), null);
+
+        Assert.Contains("tests/Crm.Application.Tests/Crm.Application.Tests.csproj", result.Created);
+        Assert.Contains("<Project Path=\"tests/Crm.Application.Tests/Crm.Application.Tests.csproj\" />", Read("Crm.slnx"));
+        Assert.Contains("services.AddDbContext<CrmDbContext>(options => options.UseInMemoryDatabase(database));",
+            Read("tests/Crm.Application.Tests/Common/TestHost.cs"));
+
+        var tests = Read("tests/Crm.Application.Tests/Features/Regions/RegionFeatureTests.cs");
+        Assert.Contains("Name = TestValues.Text(\"Name\", i, 100),", tests);
+        Assert.Contains("ChangedOn = read.ChangedOn,", tests);
+        Assert.Contains("with { ChangedOn = new DateTime(2000, 1, 1) }", tests);
+        Assert.Contains("Assert.ThrowsAsync<ConflictException>", tests);
+        Assert.Contains("public async Task Create_without_Name_is_invalid()", tests);
+        Assert.Contains("new string('x', 101)", tests);
+        Assert.Contains("IgnoreQueryFilters().SingleAsync(x => x.Id == id)", tests);
+        Assert.DoesNotContain("Delete_removes_the_record", tests);
+    }
+
+    [Fact]
+    public void Generate_TableWithoutVersionOrSoftDelete_TestsAHardDelete()
+    {
+        CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", Account(), null);
+
+        var tests = Read("tests/Crm.Application.Tests/Features/Accounts/AccountFeatureTests.cs");
+        Assert.Contains("public async Task Delete_removes_the_record()", tests);
+        Assert.DoesNotContain("ConflictException>", tests);
+    }
+
+    [Fact]
+    public void Generate_SolutionWithoutTestsProject_ListsItOnce()
+    {
+        CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", Account(), null);
+        var slnx = Path.Combine(_root, "Crm.slnx");
+        // As generated before there was a tests project.
+        File.WriteAllText(slnx, System.Text.RegularExpressions.Regex.Replace(File.ReadAllText(slnx),
+            @"  <Folder Name=""/tests/"">[\s\S]*?</Folder>\r?\n", ""));
+
+        var first = CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", Account(), null);
+        var second = CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", Account(), null);
+
+        Assert.Contains("Crm.slnx", first.Overwritten);
+        Assert.DoesNotContain("Crm.slnx", second.Overwritten);
+        Assert.Equal(1, Count(Read("Crm.slnx"), "Crm.Application.Tests.csproj"));
+    }
+
     private static EntityDefinition Account() => Entity("Account", "Accounts", "dbo.Account",
     [
         Column("Id", "int", required: true, key: true, identity: true),
@@ -960,7 +1014,7 @@ public sealed class CleanArchitectureGeneratorTests : IDisposable
         Assert.Contains("CreatedBy = userRecordId,", Read("src/Crm.Application/Features/Members/Commands/CreateMemberCommand.cs"));
         Assert.Contains("builder.Services.AddScoped<ICurrentUser, HttpCurrentUser>();", Read("src/Crm.WebApi/Program.cs"));
         Assert.Contains(result.Notes!, note => note.StartsWith("Member is the users table"));
-        Assert.Equal(12, CleanArchitectureGenerator.ExistingFeatureFiles("Crm", _root, Member()).Count); // 11 + GetCurrentMemberQuery
+        Assert.Equal(13, CleanArchitectureGenerator.ExistingFeatureFiles("Crm", _root, Member()).Count); // 12 + GetCurrentMemberQuery
     }
 
 
