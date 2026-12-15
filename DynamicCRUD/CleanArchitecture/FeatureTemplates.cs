@@ -60,6 +60,13 @@ public static class FeatureTemplates
             if (p.IsReadOnly) settings.Append(".ValueGeneratedOnAddOrUpdate()");
             if (settings.Length > 0) lines.Add($"builder.Property(e => e.{p.Name}){settings};");
         }
+        if (e.AuditProperty(AuditRole.IsDeleted) is { } isDeleted)
+        {
+            // Soft delete: every query (lists, lookups, get by id, update, delete) skips deleted rows.
+            lines.Add(isDeleted.IsNullable
+                ? $"builder.HasQueryFilter(e => e.{isDeleted.Name} != true);"
+                : $"builder.HasQueryFilter(e => !e.{isDeleted.Name});");
+        }
 
         return $$"""
             {{Header}}
@@ -306,6 +313,7 @@ public static class FeatureTemplates
     static string CreateCommand(string n, EntityDefinition e)
     {
         var properties = e.CreateProperties.ToList();
+        var audit = Audit(e, [AuditRole.CreatedOn, AuditRole.CreatedBy, AuditRole.ChangedOn, AuditRole.ChangedBy], (p, v) => $"{p.Name} = {v},");
         return $$"""
             {{Header}}
             using FluentValidation;
@@ -329,14 +337,14 @@ public static class FeatureTemplates
                 }
             }
 
-            public sealed class Create{{e.Name}}CommandHandler(IApplicationDbContext context)
+            public sealed class Create{{e.Name}}CommandHandler(IApplicationDbContext context{{audit.Parameters}})
                 : IRequestHandler<Create{{e.Name}}Command, {{e.Key.ClrType}}>
             {
                 public async Task<{{e.Key.ClrType}}> Handle(Create{{e.Name}}Command request, CancellationToken cancellationToken)
-                {
+                {{{audit.Now}}
                     var entity = new {{e.Name}}
                     {
-            {{Join(properties, p => $"{p.Name} = request.{p.Name},", 16)}}
+            {{Join(properties.Select(p => $"{p.Name} = request.{p.Name},").Concat(audit.Lines), l => l, 12)}}
                     };
 
                     context.Set<{{e.Name}}>().Add(entity);
@@ -352,6 +360,7 @@ public static class FeatureTemplates
     {
         var properties = e.UpdateProperties.ToList();
         var validated = new[] { e.Key }.Concat(properties).ToList();
+        var audit = Audit(e, [AuditRole.ChangedOn, AuditRole.ChangedBy], (p, v) => $"entity.{p.Name} = {v};");
         return $$"""
             {{Header}}
             using FluentValidation;
@@ -376,15 +385,15 @@ public static class FeatureTemplates
                 }
             }
 
-            public sealed class Update{{e.Name}}CommandHandler(IApplicationDbContext context)
+            public sealed class Update{{e.Name}}CommandHandler(IApplicationDbContext context{{audit.Parameters}})
                 : IRequestHandler<Update{{e.Name}}Command>
             {
                 public async Task Handle(Update{{e.Name}}Command request, CancellationToken cancellationToken)
-                {
+                {{{audit.Now}}
                     var entity = await context.Set<{{e.Name}}>().FindAsync([request.{{e.Key.Name}}], cancellationToken)
                         ?? throw new NotFoundException(nameof({{e.Name}}), request.{{e.Key.Name}});
 
-            {{Join(properties, p => $"entity.{p.Name} = request.{p.Name};", 8)}}
+            {{Join(properties.Select(p => $"entity.{p.Name} = request.{p.Name};").Concat(audit.Lines), l => l, 8)}}
 
                     await context.SaveChangesAsync(cancellationToken);
                 }
@@ -393,31 +402,77 @@ public static class FeatureTemplates
             """;
     }
 
-    static string DeleteCommand(string n, EntityDefinition e) => $$"""
-        {{Header}}
-        using {{n}}.Application.Common.Exceptions;
-        using {{n}}.Application.Common.Interfaces;
-        using {{n}}.Domain.Entities;
-        using MediatR;
+    static string DeleteCommand(string n, EntityDefinition e)
+    {
+        var audit = e.IsSoftDelete
+            ? Audit(e, [AuditRole.IsDeleted, AuditRole.DeletedOn, AuditRole.DeletedBy, AuditRole.ChangedOn, AuditRole.ChangedBy],
+                (p, v) => $"entity.{p.Name} = {v};")
+            : ("", "", [$"context.Set<{e.Name}>().Remove(entity);"]);
+        var summary = e.IsSoftDelete
+            ? $"Marks a {Words(e.Name)} as deleted: the row stays in the table, and queries no longer return it."
+            : $"Deletes a {Words(e.Name)}.";
+        return $$"""
+            {{Header}}
+            using {{n}}.Application.Common.Exceptions;
+            using {{n}}.Application.Common.Interfaces;
+            using {{n}}.Domain.Entities;
+            using MediatR;
 
-        namespace {{n}}.Application.Features.{{e.PluralName}}.Commands;
+            namespace {{n}}.Application.Features.{{e.PluralName}}.Commands;
 
-        public sealed record Delete{{e.Name}}Command({{e.Key.ClrType}} {{e.Key.Name}}) : IRequest;
+            /// <summary>{{summary}}</summary>
+            public sealed record Delete{{e.Name}}Command({{e.Key.ClrType}} {{e.Key.Name}}) : IRequest;
 
-        public sealed class Delete{{e.Name}}CommandHandler(IApplicationDbContext context)
-            : IRequestHandler<Delete{{e.Name}}Command>
-        {
-            public async Task Handle(Delete{{e.Name}}Command request, CancellationToken cancellationToken)
+            public sealed class Delete{{e.Name}}CommandHandler(IApplicationDbContext context{{audit.Parameters}})
+                : IRequestHandler<Delete{{e.Name}}Command>
             {
-                var entity = await context.Set<{{e.Name}}>().FindAsync([request.{{e.Key.Name}}], cancellationToken)
-                    ?? throw new NotFoundException(nameof({{e.Name}}), request.{{e.Key.Name}});
+                public async Task Handle(Delete{{e.Name}}Command request, CancellationToken cancellationToken)
+                {{{audit.Now}}
+                    var entity = await context.Set<{{e.Name}}>().FindAsync([request.{{e.Key.Name}}], cancellationToken)
+                        ?? throw new NotFoundException(nameof({{e.Name}}), request.{{e.Key.Name}});
 
-                context.Set<{{e.Name}}>().Remove(entity);
-                await context.SaveChangesAsync(cancellationToken);
+            {{Join(audit.Lines, l => l, 8)}}
+                    await context.SaveChangesAsync(cancellationToken);
+                }
             }
-        }
 
-        """;
+            """;
+    }
+
+    static string Words(string name) => DynamicCRUD.Services.StringHelperService.AddSpacesToSentence(name).ToLowerInvariant();
+
+    /// <summary>
+    /// Assignments that fill the table's audit columns with the time and the signed-in user, the handler's extra
+    /// constructor parameters, and the line that reads the clock. Empty when the table has none of these columns.
+    /// "Who" columns that aren't text are skipped: they can't hold the signed-in user's id.
+    /// </summary>
+    static (string Parameters, string Now, List<string> Lines) Audit(
+        EntityDefinition e, AuditRole[] roles, Func<PropertyDefinition, string, string> assign)
+    {
+        var lines = new List<string>();
+        bool usesClock = false, usesUser = false;
+        foreach (var role in roles)
+        {
+            if (e.AuditProperty(role) is not { } p) continue;
+            string? value = role switch
+            {
+                AuditRole.IsDeleted => "true",
+                _ when p.IsAuditUser && p.IsString =>
+                    $"currentUser.AuditName({(p.MaxLength is { } max ? max.ToString() : "")}){(p.IsNullable ? "" : " ?? \"system\"")}",
+                _ when p.IsAuditUser => null,
+                _ => p.ClrType == "DateTimeOffset" ? "now" : (e.UsesLocalTime ? "now.DateTime" : "now.UtcDateTime"),
+            };
+            if (value is null) continue;
+            usesClock |= value.StartsWith("now", StringComparison.Ordinal);
+            usesUser |= value.StartsWith("currentUser", StringComparison.Ordinal);
+            lines.Add(assign(p, value));
+        }
+        var parameters = (usesUser ? ", ICurrentUser currentUser" : "") + (usesClock ? ", TimeProvider clock" : "");
+        var now = !usesClock ? "" : e.UsesLocalTime
+            ? "\n        var now = clock.GetLocalNow(); // local time, as the database's defaults (getdate()) record\n"
+            : "\n        var now = clock.GetUtcNow();\n";
+        return (parameters, now, lines);
+    }
 
     static string Controller(string n, EntityDefinition e)
     {

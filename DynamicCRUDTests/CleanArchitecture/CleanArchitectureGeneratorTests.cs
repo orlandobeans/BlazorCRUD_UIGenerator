@@ -374,7 +374,8 @@ public sealed class CleanArchitectureGeneratorTests : IDisposable
         var model = Read("src/Crm.WebUI/Models/ContactModel.cs");
         Assert.Contains("[Required(ErrorMessage = \"First Name is required.\")]", model);
         Assert.Contains("[StringLength(50)]", model);
-        Assert.Contains("[Required(ErrorMessage = \"Created On is required.\")]", model);
+        // CreatedOn is an audit column: the API fills it, so the form doesn't require it.
+        Assert.DoesNotContain("[Required(ErrorMessage = \"Created On is required.\")]", model);
         Assert.Contains("public DateTime? CreatedOn { get; set; } = DateTime.Today;", model);
 
         var client = Read("src/Crm.WebUI/ApiClients/ContactApiClient.cs");
@@ -396,7 +397,7 @@ public sealed class CleanArchitectureGeneratorTests : IDisposable
         Assert.Contains("@bind-Value=\"_model.EmailAddress\"", dialog);
         Assert.Contains("Lines=\"3\"", dialog);
         Assert.Contains("<MudNumericField T=\"decimal?\" @bind-Value=\"_model.Revenue\"", dialog);
-        Assert.Contains("InputType=\"InputType.DateTimeLocal\"", dialog);
+        Assert.DoesNotContain("_model.CreatedOn", dialog); // audit column, filled by the API
         Assert.DoesNotContain("@bind-Value=\"_model.Id\"", dialog);
     }
 
@@ -633,6 +634,161 @@ public sealed class CleanArchitectureGeneratorTests : IDisposable
 
         Assert.Contains(result.Notes!, note => note.Contains("Regenerate Account"));
         Assert.Contains("@bind-Value=\"_accountId\"", Read("src/Crm.WebUI/Pages/People/PersonDialog.razor"));
+    }
+
+    // Like the Crm tables: audit columns (CreatedBy is an int, so it can't hold the user) and soft delete.
+    private static EntityDefinition Region() => Entity("Region", "Regions", "dbo.Region",
+    [
+        Column("Id", "int", required: true, key: true, identity: true),
+        Column("Name", "nvarchar", 100, required: true, filter: true, sort: true),
+        Column("CreatedDate", "datetime2", 8), // a business date, not an audit column
+        Column("CreatedOn", "datetime2", 8, required: true, sort: true),
+        Column("CreatedBy", "int"),
+        Column("ChangedOn", "datetimeoffset", 10, required: true),
+        Column("ChangedBy", "nvarchar", 20, required: true),
+        Column("IsDeleted", "bit", 1, required: true, filter: true),
+        Column("DeletedOn", "datetime2", 8),
+        Column("DeletedBy", "nvarchar", 256),
+    ]);
+
+    [Fact]
+    public void FromColumns_RecognisesAuditAndSoftDeleteColumns()
+    {
+        var region = Region();
+        AuditRole Role(string name) => region.Properties.Single(p => p.Name == name).Audit;
+
+        Assert.Equal(AuditRole.None, Role("CreatedDate"));
+        Assert.Equal(AuditRole.CreatedOn, Role("CreatedOn"));
+        Assert.Equal(AuditRole.CreatedBy, Role("CreatedBy"));
+        Assert.Equal(AuditRole.ChangedOn, Role("ChangedOn"));
+        Assert.Equal(AuditRole.IsDeleted, Role("IsDeleted"));
+        Assert.True(region.IsSoftDelete);
+        Assert.Equal(["Name", "CreatedDate"], region.UpdateProperties.Select(p => p.Name));
+        Assert.Equal(["CreatedBy"], region.UnfilledUserColumns.Select(p => p.Name));
+
+        // Without IsDeleted, DeletedOn is an ordinary column; a required non-text "who" column stays an input.
+        var plain = Entity("Note", "Notes", "dbo.Note",
+        [
+            Column("Id", "int", required: true, key: true, identity: true),
+            Column("DeletedOn", "datetime2", 8),
+            Column("CreatedBy", "int", required: true),
+        ]);
+        Assert.False(plain.IsSoftDelete);
+        Assert.False(plain.HasAuditColumns);
+    }
+
+    [Fact]
+    public void Generate_AuditColumns_AreFilledByTheHandlers()
+    {
+        var result = CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", Region(), null);
+
+        var create = Read("src/Crm.Application/Features/Regions/Commands/CreateRegionCommand.cs");
+        Assert.Contains("CreateRegionCommandHandler(IApplicationDbContext context, ICurrentUser currentUser, TimeProvider clock)", create);
+        Assert.Contains("var now = clock.GetUtcNow();", create);
+        Assert.Contains("CreatedOn = now.UtcDateTime,", create);
+        Assert.Contains("ChangedOn = now,", create); // DateTimeOffset
+        Assert.Contains("ChangedBy = currentUser.AuditName(20) ?? \"system\",", create);
+        Assert.DoesNotContain("CreatedBy", create);
+        Assert.DoesNotContain("public bool IsDeleted", create);
+        Assert.Contains("public DateTime? CreatedDate { get; init; }", create);
+
+        var update = Read("src/Crm.Application/Features/Regions/Commands/UpdateRegionCommand.cs");
+        Assert.Contains("entity.ChangedOn = now;", update);
+        Assert.DoesNotContain("CreatedOn", update);
+
+        Assert.Contains("builder.Services.AddScoped<ICurrentUser, HttpCurrentUser>();", Read("src/Crm.WebApi/Program.cs"));
+        Assert.Contains("public string? UserName =>", Read("src/Crm.WebApi/Infrastructure/HttpCurrentUser.cs"));
+        Assert.Contains("public static string? AuditName(", Read("src/Crm.Application/Common/Interfaces/ICurrentUser.cs"));
+        Assert.Contains(result.Notes!, note => note.StartsWith("CreatedBy isn't text"));
+    }
+
+    [Theory]
+    [InlineData("(getdate())", null, true)]
+    [InlineData("(sysutcdatetime())", true, false)] // the table's own default wins
+    [InlineData(null, true, true)]                  // no default: follow the rest of the database
+    [InlineData(null, null, false)]                 // nothing to go on: UTC
+    public void FromColumns_AuditTimesFollowTheDatabaseDefaults(string? createdOnDefault, bool? databaseUsesLocalTime, bool local)
+    {
+        var columns = new List<ClientDatabaseColumn>
+        {
+            Column("Id", "int", required: true, key: true, identity: true),
+            Column("CreatedOn", "datetime2", 8, required: true),
+        };
+        columns[1].DefaultValue = createdOnDefault;
+        columns.ForEach(c => c.DatabaseUsesLocalTime = databaseUsesLocalTime);
+        var entity = Entity("Tag", "Tags", "dbo.Tag", columns);
+        Assert.Equal(local, entity.UsesLocalTime);
+
+        CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", entity, null);
+        var create = Read("src/Crm.Application/Features/Tags/Commands/CreateTagCommand.cs");
+        Assert.Contains(local ? "var now = clock.GetLocalNow();" : "var now = clock.GetUtcNow();", create);
+        Assert.Contains(local ? "CreatedOn = now.DateTime," : "CreatedOn = now.UtcDateTime,", create);
+    }
+
+    [Fact]
+    public void Generate_SoftDelete_MarksRowsInsteadOfRemovingThem()
+    {
+        CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", Region(), null);
+
+        var delete = Read("src/Crm.Application/Features/Regions/Commands/DeleteRegionCommand.cs");
+        Assert.Contains("entity.IsDeleted = true;", delete);
+        Assert.Contains("entity.DeletedOn = now.UtcDateTime;", delete);
+        Assert.Contains("entity.DeletedBy = currentUser.AuditName(256);", delete);
+        Assert.DoesNotContain(".Remove(entity)", delete);
+        Assert.Contains("builder.HasQueryFilter(e => !e.IsDeleted);",
+            Read("src/Crm.Infrastructure/Persistence/Configurations/RegionConfiguration.cs"));
+
+        // Tables without IsDeleted still delete the row, and their handlers need nothing extra.
+        CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", Contact(), null);
+        var contactDelete = Read("src/Crm.Application/Features/Contacts/Commands/DeleteContactCommand.cs");
+        Assert.Contains("context.Set<Contact>().Remove(entity);", contactDelete);
+        Assert.Contains("DeleteContactCommandHandler(IApplicationDbContext context)\n", contactDelete.ReplaceLineEndings("\n"));
+    }
+
+    [Fact]
+    public void Generate_WithUi_HidesAuditColumnsFromTheForm()
+    {
+        GenerateWithUi(Region());
+
+        var dialog = Read("src/Crm.WebUI/Pages/Regions/RegionDialog.razor");
+        Assert.Contains("_model.Name", dialog);
+        Assert.Contains("_model.CreatedDate", dialog);
+        Assert.Contains("InputType=\"InputType.DateTimeLocal\"", dialog);
+        foreach (var hidden in new[] { "CreatedOn", "ChangedBy", "IsDeleted", "DeletedOn" })
+        {
+            Assert.DoesNotContain($"_model.{hidden}", dialog);
+        }
+
+        var model = Read("src/Crm.WebUI/Models/RegionModel.cs").ReplaceLineEndings("\n");
+        Assert.DoesNotContain("[Required(ErrorMessage = \"Changed By is required.\")]", model);
+        Assert.Contains("[Required(ErrorMessage = \"Name is required.\")]", model);
+
+        var list = Read("src/Crm.WebUI/Pages/Regions/Index.razor");
+        Assert.Contains("DataLabel=\"Created On\"", list);
+        Assert.DoesNotContain("DataLabel=\"Is Deleted\"", list);
+    }
+
+    [Fact]
+    public void Generate_AuditColumns_RegisterServicesInAnExistingProgram()
+    {
+        CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", Contact(), null);
+        var programFile = Path.Combine(_root, "src/Crm.WebApi/Program.cs");
+        var before = File.ReadAllText(programFile).ReplaceLineEndings("\n")
+            .Replace("using Crm.Application.Common.Interfaces;\n", "")
+            .Replace(SolutionTemplates.AuditServices + "\n", "");
+        File.WriteAllText(programFile, before); // as generated before audit columns were supported
+        Assert.DoesNotContain("HttpCurrentUser", before);
+
+        var result = CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", Region(), null);
+
+        var program = File.ReadAllText(programFile);
+        Assert.Contains("using Crm.Application.Common.Interfaces;", program);
+        Assert.Contains("builder.Services.AddSingleton(TimeProvider.System);", program);
+        Assert.Contains("src/Crm.WebApi/Program.cs", result.Overwritten);
+        Assert.Empty(result.Warnings);
+
+        CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", Region(), null);
+        Assert.Equal(program, File.ReadAllText(programFile)); // added once
     }
 
 

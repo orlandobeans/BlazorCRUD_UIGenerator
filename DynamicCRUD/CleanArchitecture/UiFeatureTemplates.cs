@@ -32,7 +32,9 @@ public static class UiFeatureTemplates
         var lines = new List<string>();
         foreach (var p in e.Properties)
         {
-            var needsRequired = (p.IsString && !p.IsNullable && (!p.IsKey || !p.IsDatabaseGenerated)) || IsRequiredDate(p);
+            // The API fills audit columns, so the form never asks for them.
+            var needsRequired = p.Audit == AuditRole.None
+                && ((p.IsString && !p.IsNullable && (!p.IsKey || !p.IsDatabaseGenerated)) || IsRequiredDate(p));
             if (needsRequired) lines.Add($"[Required(ErrorMessage = \"{Escape(p.Label)} is required.\")]");
             if (p.IsString && p.MaxLength is { } max) lines.Add($"[StringLength({max})]");
             lines.Add($"[Display(Name = \"{Escape(p.Label)}\")]");
@@ -593,7 +595,8 @@ public static class UiFeatureTemplates
     /// <remarks>Foreign keys with a dropdown are shown too (as names), after the picked columns, within the limit.</remarks>
     static List<PropertyDefinition> ListColumns(EntityDefinition e, IReadOnlyList<ForeignKeyLookup>? lookups = null)
     {
-        var displayable = e.Properties.Where(p => !p.IsKey && p.ClrType != "byte[]").ToList();
+        // Deleted rows never reach the list, so IsDeleted, DeletedOn and DeletedBy would always be empty.
+        var displayable = e.Properties.Where(p => !p.IsKey && p.ClrType != "byte[]" && !p.IsDeletionColumn).ToList();
         var picked = displayable.Where(p => p.Searchable || p.Sortable).ToList();
         var columns = picked.Count > 0 ? picked : displayable;
         var looked = (lookups ?? []).Select(l => l.Property).Where(displayable.Contains).ToList();

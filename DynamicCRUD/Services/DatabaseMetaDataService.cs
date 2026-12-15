@@ -87,6 +87,18 @@ namespace DynamicCRUD.Services
                         column.ReferencedTable = referencedTable;
                     }
                 }
+
+                // Defaults tell the generator whether a table records local time (getdate()) or UTC (getutcdate()).
+                var defaults = GetColumnDefaults(sqlCon, tableName, schemaName);
+                var databaseUsesLocalTime = DatabaseUsesLocalTime(sqlCon);
+                foreach (var column in columns)
+                {
+                    if (column.OriginalColumnName is { } name && defaults.TryGetValue(name, out var definition))
+                    {
+                        column.DefaultValue = definition;
+                    }
+                    column.DatabaseUsesLocalTime = databaseUsesLocalTime;
+                }
             }
             //https://docs.microsoft.com/en-us/dotnet/api/microsoft.data.sqlclient.sqldatareader.getschematable?f1url=%3FappId%3DDev16IDEF1%26l%3DEN-US%26k%3Dk(Microsoft.Data.SqlClient.SqlDataReader.GetSchemaTable);k(DevLang-csharp)%26rd%3Dtrue&view=sqlclient-dotnet-standard-4.1
             return columns; //.OrderBy(o => o.ColumnName).ToList();
@@ -115,6 +127,48 @@ namespace DynamicCRUD.Services
                 references.TryAdd(reader.GetString(0), $"{reader.GetString(1)}.{reader.GetString(2)}");
             }
             return references;
+        }
+
+        /// <summary>Column name → its default constraint's definition, e.g. "(getdate())".</summary>
+        static Dictionary<string, string> GetColumnDefaults(SqlConnection connection, string tableName, string schemaName)
+        {
+            var defaults = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                SELECT c.name, dc.definition
+                FROM sys.default_constraints dc
+                JOIN sys.columns c ON c.object_id = dc.parent_object_id AND c.column_id = dc.parent_column_id
+                WHERE dc.parent_object_id = OBJECT_ID(@table)
+                """;
+            var qualified = tableName.Contains('.') ? tableName : $"{schemaName}.{tableName}";
+            command.Parameters.AddWithValue("@table", qualified);
+            using var reader = command.ExecuteReader();
+            while (reader.Read())
+            {
+                defaults.TryAdd(reader.GetString(0), reader.GetString(1));
+            }
+            return defaults;
+        }
+
+        /// <summary>
+        /// True when most date defaults in the database are local time (getdate(), sysdatetime()), false when most are
+        /// UTC (getutcdate(), sysutcdatetime()), null when there are none.
+        /// </summary>
+        static bool? DatabaseUsesLocalTime(SqlConnection connection)
+        {
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                SELECT
+                    SUM(CASE WHEN definition LIKE '%utc%' THEN 0
+                             WHEN definition LIKE '%getdate()%' OR definition LIKE '%sysdatetime()%'
+                               OR definition LIKE '%current_timestamp%' THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN definition LIKE '%getutcdate()%' OR definition LIKE '%sysutcdatetime()%' THEN 1 ELSE 0 END)
+                FROM sys.default_constraints
+                """;
+            using var reader = command.ExecuteReader();
+            if (!reader.Read() || reader.IsDBNull(0)) return null;
+            int local = reader.GetInt32(0), utc = reader.GetInt32(1);
+            return local == 0 && utc == 0 ? null : local > utc;
         }
 
         public DataTable GetData(string conStr, string tableName, int maxRows, string modelName, string? searchTerm = null, string schemaName = "dbo")

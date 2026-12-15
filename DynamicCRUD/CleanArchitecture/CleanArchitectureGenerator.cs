@@ -273,6 +273,23 @@ public static partial class CleanArchitectureGenerator
             }
         }
 
+        if (entity.HasAuditColumns)
+        {
+            foreach (var path in AddAuditServices(rootFolder, solutionName, warnings))
+            {
+                MarkChanged(path);
+            }
+            var unfilled = entity.UnfilledUserColumns.Select(p => p.Name).ToList();
+            if (unfilled.Count > 0)
+            {
+                notes.Add(unfilled.Count == 1
+                    ? $"{unfilled[0]} isn't text, so it can't hold the signed-in user and isn't filled. " +
+                      "The other audit columns are filled automatically."
+                    : $"{string.Join(", ", unfilled)} aren't text, so they can't hold the signed-in user and aren't filled. " +
+                      "The other audit columns are filled automatically.");
+            }
+        }
+
         var lookups = includeUi ? ResolveLookups(rootFolder, solutionName, entity, notes) : [];
         foreach (var (path, content) in FeatureFiles(solutionName, entity, includeUi, lookups))
         {
@@ -291,6 +308,32 @@ public static partial class CleanArchitectureGenerator
                 overwritten.Add(path);
             }
         }
+    }
+
+    /// <summary>
+    /// Registers the signed-in user and the clock in the WebApi Program.cs, which handlers of tables with audit columns
+    /// need. Solutions generated before audit columns were supported lack them. Returns the files it changed.
+    /// </summary>
+    static List<string> AddAuditServices(string rootFolder, string solutionName, List<string> warnings)
+    {
+        var programPath = $"src/{solutionName}.WebApi/Program.cs";
+        var programFile = Path.Combine(rootFolder, programPath);
+        var program = File.Exists(programFile) ? File.ReadAllText(programFile) : null;
+        if (program is null || program.Contains(SolutionTemplates.AuditServicesMarker, StringComparison.Ordinal)) return [];
+
+        var edited = program;
+        foreach (var (anchor, replacement) in SolutionTemplates.AuditServicesEdits(solutionName))
+        {
+            var at = edited.IndexOf(anchor, StringComparison.Ordinal);
+            if (at < 0)
+            {
+                warnings.Add($"{programPath}: register the services that fill audit columns:\n{SolutionTemplates.AuditServices}");
+                return [];
+            }
+            edited = edited.Remove(at, anchor.Length).Insert(at, replacement);
+        }
+        File.WriteAllText(programFile, edited.ReplaceLineEndings());
+        return [programPath];
     }
 
     /// <summary>

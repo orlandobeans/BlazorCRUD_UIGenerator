@@ -23,5 +23,12 @@
         public bool ForeignKey { get; set; }= false;
         /// <summary>For a single-column foreign key in the database: the table it refers to, as "schema.table".</summary>
         public string? ReferencedTable { get; set; }
+        /// <summary>The column's default in the database, e.g. "(getdate())"; null when it has none.</summary>
+        public string? DefaultValue { get; set; }
+        /// <summary>
+        /// Whether the database's date defaults mostly use local time (getdate()) rather than UTC (getutcdate()); null
+        /// when it has none. The same for every column of a table: it decides audit times when the table has no default.
+        /// </summary>
+        public bool? DatabaseUsesLocalTime { get; set; }
     }
 }

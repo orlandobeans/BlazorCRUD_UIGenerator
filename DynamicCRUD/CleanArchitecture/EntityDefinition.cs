@@ -12,6 +12,12 @@ public sealed class EntityDefinition
     public required PropertyDefinition Key { get; init; }
     public required IReadOnlyList<PropertyDefinition> Properties { get; init; }
 
+    /// <summary>
+    /// Audit times are local time rather than UTC: the table's own time defaults use getdate(), or it has none and most
+    /// of the database's do. Keeps new rows consistent with what the database already records.
+    /// </summary>
+    public bool UsesLocalTime { get; init; }
+
     public string CamelName => char.ToLowerInvariant(Name[0]) + Name[1..];
     public string RouteSegment => PluralName.ToLowerInvariant();
 
@@ -25,6 +31,17 @@ public sealed class EntityDefinition
     public IEnumerable<PropertyDefinition> SearchProperties => Properties.Where(p => p.Searchable && p.IsString);
     public IEnumerable<PropertyDefinition> SortProperties => Properties.Where(p => p.Sortable && !p.IsKey && p.ClrType != "byte[]");
     public IEnumerable<PropertyDefinition> ForeignKeyFilters => Properties.Where(p => p.IsForeignKey && !p.IsKey);
+
+    /// <summary>The column filled automatically for this role, if the table has one.</summary>
+    public PropertyDefinition? AuditProperty(AuditRole role) => Properties.FirstOrDefault(p => p.Audit == role);
+
+    /// <summary>Deleting sets IsDeleted instead of removing the row, and queries skip deleted rows.</summary>
+    public bool IsSoftDelete => AuditProperty(AuditRole.IsDeleted) is not null;
+
+    public bool HasAuditColumns => Properties.Any(p => p.Audit != AuditRole.None);
+
+    /// <summary>"Who" columns that can't hold the signed-in user (not text), so they are left as they are.</summary>
+    public IEnumerable<PropertyDefinition> UnfilledUserColumns => Properties.Where(p => p.IsAuditUser && !p.IsString);
 
     // Columns that name a record, in order of preference. "Title" comes after the person names on purpose: on a
     // contact it is the job title, not what identifies the contact.
@@ -119,6 +136,15 @@ public sealed class EntityDefinition
             });
         }
 
+        // Audit and soft-delete columns are filled by the API, not typed in. Deleted* only count next to IsDeleted.
+        var hasIsDeleted = properties.Any(p => AuditColumns.RoleOf(p) == AuditRole.IsDeleted);
+        properties = properties
+            .Select(p => AuditColumns.RoleOf(p) is var role && role != AuditRole.None
+                         && (hasIsDeleted || role is not (AuditRole.DeletedOn or AuditRole.DeletedBy))
+                ? p.WithAudit(role)
+                : p)
+            .ToList();
+
         var key = properties.Single(p => p.IsKey);
         if (!SqlTypeMapper.IsSupportedKeyType(key.ClrType))
         {
@@ -138,7 +164,19 @@ public sealed class EntityDefinition
             TableName = tableName,
             Key = key,
             Properties = properties,
+            UsesLocalTime = TimeDefaultsAreLocal(columnList),
         };
+    }
+
+    static bool TimeDefaultsAreLocal(List<ClientDatabaseColumn> columns)
+    {
+        var definitions = columns
+            .Where(c => c.DefaultValue is not null && SqlTypeMapper.ToClrType(c.DataType) == "DateTime")
+            .Select(c => c.DefaultValue!.ToLowerInvariant())
+            .ToList();
+        if (definitions.Any(d => d.Contains("utc"))) return false;
+        if (definitions.Any(d => d.Contains("getdate()") || d.Contains("sysdatetime()") || d.Contains("current_timestamp"))) return true;
+        return columns.FirstOrDefault()?.DatabaseUsesLocalTime ?? false;
     }
 }
 
@@ -164,10 +202,23 @@ public sealed class PropertyDefinition
     /// <summary>For a foreign key read from the database: the table it refers to, as "schema.table".</summary>
     public string? ReferencedTable { get; init; }
 
+    /// <summary>Set for audit and soft-delete columns, which the API fills itself.</summary>
+    public AuditRole Audit { get; init; }
+
     public bool IsString => ClrType == "string";
     public bool IsReferenceType => ClrType is "string" or "byte[]";
     public bool IsRowVersion => SqlType is "timestamp" or "rowversion";
-    public bool IsWritable => !IsDatabaseGenerated && !IsReadOnly && !IsRowVersion;
+    public bool IsWritable => !IsDatabaseGenerated && !IsReadOnly && !IsRowVersion && Audit == AuditRole.None;
+    public bool IsAuditUser => Audit is AuditRole.CreatedBy or AuditRole.ChangedBy or AuditRole.DeletedBy;
+    public bool IsDeletionColumn => Audit is AuditRole.IsDeleted or AuditRole.DeletedOn or AuditRole.DeletedBy;
+
+    public PropertyDefinition WithAudit(AuditRole role) => new()
+    {
+        Name = Name, Label = Label, ColumnName = ColumnName, SqlType = SqlType, ClrType = ClrType, IsNullable = IsNullable,
+        MaxLength = MaxLength, Precision = Precision, Scale = Scale, IsKey = IsKey, IsDatabaseGenerated = IsDatabaseGenerated,
+        IsReadOnly = IsReadOnly, Searchable = Searchable, Sortable = Sortable, IsForeignKey = IsForeignKey,
+        ReferencedTable = ReferencedTable, Audit = role,
+    };
 
     /// <summary>Type as written on a property, e.g. "int?" or "string".</summary>
     public string TypeName => IsNullable ? ClrType + "?" : ClrType;
@@ -181,4 +232,45 @@ public sealed class PropertyDefinition
     };
 
     public bool NeedsColumnName => !string.Equals(Name, ColumnName, StringComparison.Ordinal);
+}
+
+/// <summary>What an audit or soft-delete column records.</summary>
+public enum AuditRole { None, CreatedOn, CreatedBy, ChangedOn, ChangedBy, DeletedOn, DeletedBy, IsDeleted }
+
+/// <summary>Recognises audit and soft-delete columns by their usual names and types.</summary>
+public static class AuditColumns
+{
+    static readonly Dictionary<string, AuditRole> Names = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["CreatedOn"] = AuditRole.CreatedOn, ["CreatedAt"] = AuditRole.CreatedOn,
+        ["CreatedOnUtc"] = AuditRole.CreatedOn, ["CreatedAtUtc"] = AuditRole.CreatedOn, ["CreatedUtc"] = AuditRole.CreatedOn,
+        ["CreatedBy"] = AuditRole.CreatedBy,
+        ["ChangedOn"] = AuditRole.ChangedOn, ["ChangedAt"] = AuditRole.ChangedOn,
+        ["ModifiedOn"] = AuditRole.ChangedOn, ["ModifiedAt"] = AuditRole.ChangedOn, ["ModifiedOnUtc"] = AuditRole.ChangedOn,
+        ["UpdatedOn"] = AuditRole.ChangedOn, ["UpdatedAt"] = AuditRole.ChangedOn, ["UpdatedOnUtc"] = AuditRole.ChangedOn,
+        ["LastModifiedOn"] = AuditRole.ChangedOn, ["LastModifiedAt"] = AuditRole.ChangedOn,
+        ["ChangedBy"] = AuditRole.ChangedBy, ["ModifiedBy"] = AuditRole.ChangedBy, ["UpdatedBy"] = AuditRole.ChangedBy,
+        ["LastModifiedBy"] = AuditRole.ChangedBy,
+        ["DeletedOn"] = AuditRole.DeletedOn, ["DeletedAt"] = AuditRole.DeletedOn, ["DeletedOnUtc"] = AuditRole.DeletedOn,
+        ["DeletedBy"] = AuditRole.DeletedBy,
+        ["IsDeleted"] = AuditRole.IsDeleted, ["Deleted"] = AuditRole.IsDeleted,
+    };
+
+    /// <summary>
+    /// The role of a column, or None. Times must be DateTime/DateTimeOffset and IsDeleted a bit. A "who" column that
+    /// isn't text and can't be empty stays a normal input, since the API has nothing to put there.
+    /// </summary>
+    public static AuditRole RoleOf(PropertyDefinition p)
+    {
+        if (p.IsKey || p.IsRowVersion || p.IsDatabaseGenerated || p.IsReadOnly || !Names.TryGetValue(p.Name, out var role))
+            return AuditRole.None;
+        return role switch
+        {
+            AuditRole.CreatedOn or AuditRole.ChangedOn or AuditRole.DeletedOn
+                when p.ClrType is "DateTime" or "DateTimeOffset" => role,
+            AuditRole.CreatedBy or AuditRole.ChangedBy or AuditRole.DeletedBy when p.IsString || p.IsNullable => role,
+            AuditRole.IsDeleted when p.ClrType == "bool" => role,
+            _ => AuditRole.None,
+        };
+    }
 }

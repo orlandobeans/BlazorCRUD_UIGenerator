@@ -113,6 +113,16 @@ When the columns load, the generator reads the table's foreign keys from SQL Ser
 * In the UI, a foreign key whose table is already generated becomes a searchable dropdown of that table's records in the add/edit dialog, and its list column shows names instead of ids. A foreign key that can't be empty must have a record chosen before saving.
 * A foreign key whose table isn't generated yet stays a plain input, and the result lists a note. Generate the referenced table first, then the table that refers to it, to get the dropdown. A table generated with an earlier version of the generator has no lookup endpoint: regenerate it too (the note says so).
 
+### Audit columns and soft delete
+
+Columns with the usual audit names are filled by the API and left out of the add/edit form:
+
+* `CreatedOn` / `CreatedAt` and `ChangedOn` / `ModifiedOn` / `UpdatedOn` (and their `...At` / `...Utc` forms): the current time. A new record gets both. The time is local when the table's date defaults use `getdate()` (or it has none and most of the database's do), so new rows match what the database already records; otherwise it is UTC.
+* `CreatedBy` and `ChangedBy` / `ModifiedBy` / `UpdatedBy`: the signed-in user's name (cut to the column's length), or `system` when nobody is signed in and the column can't be empty. A "who" column that isn't text (for example an `int` user id) can't hold the signed-in user, so it isn't filled; the result says so.
+* A table with an `IsDeleted` bit uses soft delete. Deleting sets `IsDeleted` (and `DeletedOn` / `DeletedBy` when present) instead of removing the row. An EF query filter then hides deleted rows from lists, lookups, get-by-id, update and delete. The list page doesn't show these columns.
+
+The handlers get the user from `ICurrentUser` (the Application layer) and the time from `TimeProvider`. Both are registered in the WebApi `Program.cs`; an older solution has them added the first time a table with audit columns is generated.
+
 ### Authentication (optional)
 
 `IncludeAuth` (the *Add authentication* checkbox) adds sign-in to the API and, when it is generated, the UI:

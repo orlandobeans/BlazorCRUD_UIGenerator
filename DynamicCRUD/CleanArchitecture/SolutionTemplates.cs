@@ -32,6 +32,7 @@ public static class SolutionTemplates
         yield return ($"src/{n}.Application/Common/Models/PagedResult.cs", PagedResult(n));
         yield return ($"src/{n}.Application/Common/Models/PagedQuery.cs", PagedQuery(n));
         yield return ($"src/{n}.Application/Common/Models/LookupItem.cs", LookupItem(n));
+        yield return ($"src/{n}.Application/Common/Interfaces/ICurrentUser.cs", CurrentUserInterface(n));
 
         yield return ($"src/{n}.Infrastructure/{n}.Infrastructure.csproj", InfrastructureProject(n));
         yield return ($"src/{n}.Infrastructure/DependencyInjection.cs", InfrastructureDependencyInjection(n, dbContext));
@@ -40,6 +41,7 @@ public static class SolutionTemplates
         yield return ($"src/{n}.WebApi/{n}.WebApi.csproj", WebApiProject(n, userSecretsId));
         yield return ($"src/{n}.WebApi/Program.cs", Program(n));
         yield return ($"src/{n}.WebApi/Infrastructure/GlobalExceptionHandler.cs", GlobalExceptionHandler(n));
+        yield return ($"src/{n}.WebApi/Infrastructure/HttpCurrentUser.cs", HttpCurrentUser(n));
         yield return ($"src/{n}.WebApi/appsettings.json", AppSettings());
         yield return ($"src/{n}.WebApi/appsettings.Development.json", AppSettingsDevelopment());
         yield return ($"src/{n}.WebApi/Properties/launchSettings.json", LaunchSettings());
@@ -110,6 +112,64 @@ public static class SolutionTemplates
             <ProjectReference Include="..\{n}.WebUI\{n}.WebUI.csproj" />
           </ItemGroup>
 
+
+        """;
+
+    /// <summary>Present in Program.cs once the services that fill audit columns are registered.</summary>
+    public const string AuditServicesMarker = "HttpCurrentUser";
+
+    /// <summary>Registers who is signed in and the clock, which handlers use to fill CreatedOn, ChangedBy and the like.</summary>
+    public const string AuditServices =
+        "// The signed-in user and the clock, for the audit columns (CreatedOn, ChangedBy, ...).\n" +
+        "builder.Services.AddHttpContextAccessor();\n" +
+        "builder.Services.AddScoped<ICurrentUser, HttpCurrentUser>();\n" +
+        "builder.Services.AddSingleton(TimeProvider.System);";
+
+    /// <summary>Edits to an existing WebApi Program.cs that add <see cref="AuditServices"/>, as (anchor, replacement).</summary>
+    public static IEnumerable<(string Anchor, string Replacement)> AuditServicesEdits(string n) =>
+    [
+        ($"using {n}.Application;", $"using {n}.Application;\nusing {n}.Application.Common.Interfaces;"),
+        ("builder.Services.AddControllers();", "builder.Services.AddControllers();\n" + AuditServices),
+    ];
+
+    static string CurrentUserInterface(string n) => $$"""
+        namespace {{n}}.Application.Common.Interfaces;
+
+        /// <summary>Who is making the request. Both are null when nobody is signed in.</summary>
+        public interface ICurrentUser
+        {
+            string? UserId { get; }
+
+            string? UserName { get; }
+        }
+
+        public static class CurrentUserExtensions
+        {
+            /// <summary>What audit columns such as CreatedBy record: the user name, else the id, cut to the column's length.</summary>
+            public static string? AuditName(this ICurrentUser user, int? maxLength = null)
+            {
+                var name = user.UserName ?? user.UserId;
+                return name is not null && maxLength is { } max && name.Length > max ? name[..max] : name;
+            }
+        }
+
+        """;
+
+    static string HttpCurrentUser(string n) => $$"""
+        using System.Security.Claims;
+        using {{n}}.Application.Common.Interfaces;
+
+        namespace {{n}}.WebApi.Infrastructure;
+
+        /// <summary>The signed-in user of the current HTTP request, from its claims.</summary>
+        public sealed class HttpCurrentUser(IHttpContextAccessor accessor) : ICurrentUser
+        {
+            ClaimsPrincipal? User => accessor.HttpContext?.User is { Identity.IsAuthenticated: true } user ? user : null;
+
+            public string? UserId => User?.FindFirstValue("sub") ?? User?.FindFirstValue(ClaimTypes.NameIdentifier);
+
+            public string? UserName => User?.Identity?.Name ?? User?.FindFirstValue("email") ?? User?.FindFirstValue(ClaimTypes.Email);
+        }
 
         """;
 
@@ -453,6 +513,7 @@ public static class SolutionTemplates
 
     static string Program(string n) => $$"""
         using {{n}}.Application;
+        using {{n}}.Application.Common.Interfaces;
         using {{n}}.Infrastructure;
         using {{n}}.WebApi.Infrastructure;
         using Scalar.AspNetCore;
@@ -463,6 +524,7 @@ public static class SolutionTemplates
         builder.Services.AddInfrastructure(builder.Configuration);
 
         builder.Services.AddControllers();
+        {{AuditServices}}
         builder.Services.AddProblemDetails();
         builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
         builder.Services.AddOpenApi();
