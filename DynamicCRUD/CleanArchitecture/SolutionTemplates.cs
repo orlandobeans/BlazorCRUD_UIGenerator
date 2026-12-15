@@ -81,6 +81,7 @@ public static class SolutionTemplates
         obj/
         .vs/
         *.user
+        *.env
 
         """;
 

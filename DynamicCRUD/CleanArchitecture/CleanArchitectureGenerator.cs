@@ -259,7 +259,8 @@ public static partial class CleanArchitectureGenerator
         var isNewUi = !File.Exists(Path.Combine(rootFolder, UiSolutionTemplates.ProjectPath(solutionName)));
 
         var solutionFiles = SolutionTemplates.All(solutionName, dbContextName, userSecretsId, includeUi)
-            .Concat(TestTemplates.SolutionFiles(solutionName, dbContextName));
+            .Concat(TestTemplates.SolutionFiles(solutionName, dbContextName))
+            .Concat(ProductionTemplates.All(solutionName, dbContextName));
         if (includeUi)
         {
             // A new UI is written with sign-in already in place; an existing one is upgraded below.
@@ -341,6 +342,11 @@ public static partial class CleanArchitectureGenerator
             {
                 MarkChanged(sidebar);
             }
+        }
+
+        foreach (var path in AddProductionPieces(rootFolder, solutionName, warnings))
+        {
+            MarkChanged(path);
         }
 
         var secrets = new Dictionary<string, string>();
@@ -699,6 +705,76 @@ public static partial class CleanArchitectureGenerator
         if (insertAt < 0) return false;
         File.WriteAllText(solutionPath, solution.Insert(insertAt, line));
         return true;
+    }
+
+    /// <summary>
+    /// Maps the health checks in the WebApi Program.cs, keeps env files out of git, and adds the README's production
+    /// section; each only once. Solutions generated before had none of these. Returns the files it changed.
+    /// </summary>
+    static List<string> AddProductionPieces(string rootFolder, string solutionName, List<string> warnings)
+    {
+        var changed = new List<string>();
+        var programPath = $"src/{solutionName}.WebApi/Program.cs";
+        var programFile = Path.Combine(rootFolder, programPath);
+        var program = File.Exists(programFile) ? File.ReadAllText(programFile) : null;
+        if (program is not null && !program.Contains(ProductionTemplates.HealthChecksMarker, StringComparison.Ordinal))
+        {
+            var edited = program;
+            foreach (var (anchor, replacement) in ProductionTemplates.HealthChecksEdits())
+            {
+                var at = edited.IndexOf(anchor, StringComparison.Ordinal);
+                if (at < 0)
+                {
+                    edited = null;
+                    break;
+                }
+                edited = edited.Remove(at, anchor.Length).Insert(at, replacement);
+            }
+            if (edited is null)
+            {
+                warnings.Add($"{programPath}: add the health checks (with using Microsoft.AspNetCore.Diagnostics.HealthChecks;):\n" +
+                    $"{ProductionTemplates.HealthChecksRegistration}\n\n{ProductionTemplates.HealthChecksEndpoints}");
+            }
+            else
+            {
+                File.WriteAllText(programFile, edited.ReplaceLineEndings());
+                changed.Add(programPath);
+            }
+        }
+
+        // WebUI projects generated before could not be published (see UiSolutionTemplates.BuildCompression).
+        var uiProjectPath = UiSolutionTemplates.ProjectPath(solutionName);
+        var uiProjectFile = Path.Combine(rootFolder, uiProjectPath);
+        if (File.Exists(uiProjectFile))
+        {
+            var uiProject = File.ReadAllText(uiProjectFile);
+            if (uiProject.Contains(UiSolutionTemplates.OldBuildCompression, StringComparison.Ordinal))
+            {
+                File.WriteAllText(uiProjectFile, uiProject
+                    .Replace("<!-- Incremental builds can leave", "<!-- Debug only. Incremental builds can leave", StringComparison.Ordinal)
+                    .Replace(UiSolutionTemplates.OldBuildCompression, UiSolutionTemplates.BuildCompression, StringComparison.Ordinal)
+                    .ReplaceLineEndings());
+                changed.Add(uiProjectPath);
+            }
+        }
+
+        var gitIgnoreFile = Path.Combine(rootFolder, ".gitignore");
+        if (File.Exists(gitIgnoreFile))
+        {
+            var gitIgnore = File.ReadAllText(gitIgnoreFile);
+            if (!gitIgnore.Split('\n').Any(line => line.Trim() == "*.env"))
+            {
+                File.WriteAllText(gitIgnoreFile, (gitIgnore.TrimEnd() + "\n*.env\n").ReplaceLineEndings());
+                changed.Add(".gitignore");
+            }
+        }
+
+        var hasAuth = program?.Contains(AuthTemplates.ProgramMarker, StringComparison.Ordinal) == true;
+        if (AppendToReadme(rootFolder, "## Running in production", ProductionTemplates.Readme(solutionName, hasAuth)))
+        {
+            changed.Add("README.md");
+        }
+        return changed;
     }
 
     /// <summary>

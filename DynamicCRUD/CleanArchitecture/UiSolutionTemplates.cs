@@ -75,15 +75,25 @@ public static class UiSolutionTemplates
         builder.Services.AddScoped(_ => new HttpClient { BaseAddress = new Uri(builder.HostEnvironment.BaseAddress) });
         """;
 
+    /// <summary>The WebUI project's compression setting as first generated: it broke publishing the WebApi project.</summary>
+    public const string OldBuildCompression = "<DisableBuildCompression>true</DisableBuildCompression>";
+
+    /// <summary>
+    /// Debug builds only: incremental builds could leave a stale compressed boot manifest, while a Release publish of the
+    /// WebApi needs the WebUI's compressed build assets (without them it fails with "Endpoints not found for compressed asset").
+    /// </summary>
+    public const string BuildCompression = "<DisableBuildCompression Condition=\"'$(Configuration)' == 'Debug'\">true</DisableBuildCompression>";
+
     static string Project(bool includeAuth) => $"""
         <Project Sdk="Microsoft.NET.Sdk.BlazorWebAssembly">
 
           <PropertyGroup>
             <!-- Suppress auto-generated Razor nullable context warnings -->
             <NoWarn>$(NoWarn);CS8669</NoWarn>
-            <!-- Incremental builds can leave a stale _framework/dotnet.js.gz (boot manifest) after a page changes, so the app
-                 asks for an assembly that no longer exists and fails to start. Publish still compresses (gzip and brotli). -->
-            <DisableBuildCompression>true</DisableBuildCompression>
+            <!-- Debug only: incremental builds can leave a stale _framework/dotnet.js.gz (boot manifest) after a page changes,
+                 so the app asks for an assembly that no longer exists and fails to start. Release builds and publish compress
+                 (gzip and brotli), which publishing the WebApi project needs. -->
+            {BuildCompression}
           </PropertyGroup>
 
           <ItemGroup>

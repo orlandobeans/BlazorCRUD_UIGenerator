@@ -710,6 +710,99 @@ public sealed class CleanArchitectureGeneratorTests : IDisposable
     }
 
     [Fact]
+    public void Generate_NewSolution_IsReadyForProduction()
+    {
+        var result = GenerateWithUiAndAuth();
+
+        foreach (var path in new[] { "Dockerfile", ".dockerignore", ".github/workflows/build.yml",
+                     "src/Crm.WebApi/appsettings.Production.json", "src/Crm.WebApi/Infrastructure/DatabaseHealthCheck.cs" })
+        {
+            Assert.Contains(path, result.Created);
+        }
+        Assert.Contains("dotnet publish src/Crm.WebApi/Crm.WebApi.csproj -c Release -o /app", Read("Dockerfile"));
+        Assert.Contains("ENTRYPOINT [\"dotnet\", \"Crm.WebApi.dll\"]", Read("Dockerfile"));
+        Assert.Contains("**/*.env", Read(".dockerignore"));
+        Assert.Contains("run: dotnet test Crm.slnx -c Release --no-build", Read(".github/workflows/build.yml"));
+        Assert.Contains("\"FormatterName\": \"json\"", Read("src/Crm.WebApi/appsettings.Production.json"));
+        Assert.Contains("public sealed class DatabaseHealthCheck(CrmDbContext db) : IHealthCheck",
+            Read("src/Crm.WebApi/Infrastructure/DatabaseHealthCheck.cs"));
+
+        var program = Read("src/Crm.WebApi/Program.cs");
+        Assert.Contains("using Microsoft.AspNetCore.Diagnostics.HealthChecks;", program);
+        Assert.Contains("AddCheck<DatabaseHealthCheck>(\"database\", tags: [\"ready\"]);", program);
+        Assert.Contains("app.MapHealthChecks(\"/health/ready\"", program);
+        Assert.True(program.IndexOf("MapHealthChecks", StringComparison.Ordinal) < program.IndexOf("app.Run();", StringComparison.Ordinal));
+        Assert.Contains(UiSolutionTemplates.BuildCompression, Read(UiSolutionTemplates.ProjectPath("Crm")));
+        Assert.Contains("*.env", Read(".gitignore"));
+
+        var readme = Read("README.md");
+        Assert.Equal(1, Count(readme, "## Running in production"));
+        Assert.Contains("`Jwt__Key`", readme);
+        Assert.Empty(result.Warnings);
+    }
+
+    [Fact]
+    public void Generate_ApiOnlySolution_DocumentsOnlyItsOwnSettings()
+    {
+        CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", Account(), null);
+
+        var readme = Read("README.md");
+        Assert.Contains("`ConnectionStrings__DefaultConnection`", readme);
+        Assert.DoesNotContain("Jwt__Key", readme);
+        Assert.Contains("MapHealthChecks", Read("src/Crm.WebApi/Program.cs"));
+    }
+
+    [Fact]
+    public void Generate_SolutionFromBeforeProductionSupport_IsUpgradedOnce()
+    {
+        GenerateWithUiAndAuth();
+        // As generated before: no health checks, no README section or *.env rule, the old WebUI compression setting.
+        var programPath = Path.Combine(_root, "src/Crm.WebApi/Program.cs");
+        var program = File.ReadAllText(programPath);
+        foreach (var line in ProductionTemplates.HealthChecksRegistration.Split('\n')
+                     .Concat(ProductionTemplates.HealthChecksEndpoints.Split('\n'))
+                     .Append("using Microsoft.AspNetCore.Diagnostics.HealthChecks;"))
+        {
+            program = program.Replace(line + Environment.NewLine, "");
+        }
+        File.WriteAllText(programPath, program);
+        Assert.DoesNotContain(ProductionTemplates.HealthChecksMarker, program);
+        var readmePath = Path.Combine(_root, "README.md");
+        var readme = File.ReadAllText(readmePath);
+        File.WriteAllText(readmePath, readme[..readme.IndexOf("\n## Running in production", StringComparison.Ordinal)]);
+        File.WriteAllText(Path.Combine(_root, ".gitignore"), "bin/\nobj/\n");
+        var uiProjectPath = Path.Combine(_root, UiSolutionTemplates.ProjectPath("Crm"));
+        File.WriteAllText(uiProjectPath, File.ReadAllText(uiProjectPath)
+            .Replace(UiSolutionTemplates.BuildCompression, UiSolutionTemplates.OldBuildCompression));
+
+        var first = GenerateWithUiAndAuth();
+        var second = GenerateWithUiAndAuth();
+
+        foreach (var path in new[] { "src/Crm.WebApi/Program.cs", "README.md", ".gitignore", UiSolutionTemplates.ProjectPath("Crm") })
+        {
+            Assert.Contains(path, first.Overwritten);
+            Assert.DoesNotContain(path, second.Overwritten);
+        }
+        Assert.Equal(2, Count(Read("src/Crm.WebApi/Program.cs"), "app.MapHealthChecks("));
+        Assert.Equal(1, Count(Read("README.md"), "## Running in production"));
+        Assert.Equal(1, Count(Read(".gitignore"), "*.env"));
+        Assert.DoesNotContain(UiSolutionTemplates.OldBuildCompression, Read(UiSolutionTemplates.ProjectPath("Crm")));
+        Assert.Empty(first.Warnings);
+    }
+
+    [Fact]
+    public void Generate_ProgramWithoutTheUsualLines_WarnsInsteadOfGuessing()
+    {
+        CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", Account(), null);
+        File.WriteAllText(Path.Combine(_root, "src/Crm.WebApi/Program.cs"), "var app = WebApplication.Create(args);\nawait app.RunAsync();\n");
+
+        var result = CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", Account(), null);
+
+        Assert.Contains(result.Warnings, w => w.Contains("add the health checks") && w.Contains("MapHealthChecks(\"/health/live\""));
+        Assert.DoesNotContain("src/Crm.WebApi/Program.cs", result.Overwritten);
+    }
+
+    [Fact]
     public void Generate_SolutionWithoutTestsProject_ListsItOnce()
     {
         CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", Account(), null);

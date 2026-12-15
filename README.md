@@ -155,7 +155,19 @@ When a table has a `rowversion` (`timestamp`) column, or else a `ChangedOn` audi
 
 Authentication can be turned on for an existing solution: the Infrastructure project and the WebApi `Program.cs` are patched once, and the UI's `Program.cs`, `App.razor`, `Topbar.razor` and project file are replaced only if they are unchanged since they were generated (edited ones are listed as warnings for you to update by hand).
 
-The templates are plain C# in `DynamicCRUD/CleanArchitecture` (`SolutionTemplates.cs`, `FeatureTemplates.cs`, `UiSolutionTemplates.cs` / `UiFeatureTemplates.cs` for the UI, and `AuthTemplates.cs` / `UiAuthTemplates.cs` for authentication), so they can be changed without Visual Studio's T4 tooling.
+### Running in production
+
+Every generated solution also gets what it needs outside a development machine:
+
+* **Health checks** – `/health/live` (the app is running) and `/health/ready` (the database answers too, through `WebApi/Infrastructure/DatabaseHealthCheck.cs`), open to everyone and mapped in `Program.cs`.
+* **Structured logs** – `appsettings.Production.json` switches the console logger to one JSON object per line, with UTC timestamps and scopes.
+* **Docker** – a multi-stage `Dockerfile` that publishes the WebApi (and the UI it serves) into the ASP.NET runtime image, running as a non-root user on port 8080, and a `.dockerignore` that keeps `bin`, `obj`, tests and `*.env` files out of the build.
+* **CI** – `.github/workflows/build.yml` restores, builds and tests the solution on pushes and pull requests (GitHub, Gitea and Forgejo Actions).
+* **Settings** – the generated README's *Running in production* section lists the environment variables that replace user secrets (`ConnectionStrings__DefaultConnection`, `Jwt__Key`, ...); `*.env` files are git-ignored.
+
+Solutions generated before get all of this on their next generation: `Program.cs` is patched once (or a warning shows the lines to add when it has been changed too much), the README section and the `*.env` rule are added once, and the WebUI project's `DisableBuildCompression` setting is limited to Debug builds. Before that change, a Release publish of the WebApi failed with "Endpoints not found for compressed asset".
+
+The templates are plain C# in `DynamicCRUD/CleanArchitecture` (`SolutionTemplates.cs`, `FeatureTemplates.cs`, `UiSolutionTemplates.cs` / `UiFeatureTemplates.cs` for the UI, and `AuthTemplates.cs` / `UiAuthTemplates.cs` for authentication, `TestTemplates.cs` for the tests project and `ProductionTemplates.cs` for health checks, logging, Docker and CI), so they can be changed without Visual Studio's T4 tooling.
 
 ## Files Created
 
