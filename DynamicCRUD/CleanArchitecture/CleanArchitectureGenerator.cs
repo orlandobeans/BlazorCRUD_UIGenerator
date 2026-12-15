@@ -326,6 +326,11 @@ public static partial class CleanArchitectureGenerator
             }
         }
 
+        if (entity.ConcurrencyProperty is not null && AddConflictHandling(rootFolder, solutionName, warnings) is { } handler)
+        {
+            MarkChanged(handler);
+        }
+
         var users = FindUserTable(rootFolder, solutionName, entity);
         if (entity.HasAuditColumns || entity.IdentityLinkProperty is not null)
         {
@@ -416,6 +421,30 @@ public static partial class CleanArchitectureGenerator
         sidebar = sidebar.Insert(lineStart, UiAuthTemplates.SidebarRolesLink(solutionName, indent));
         File.WriteAllText(sidebarFile, sidebar.ReplaceLineEndings());
         return sidebarPath;
+    }
+
+    /// <summary>
+    /// Makes GlobalExceptionHandler answer 409 for a ConflictException (an update of a record that changed after the
+    /// client read it). Solutions generated before update conflicts were checked lack it. Returns the path when it changed.
+    /// </summary>
+    static string? AddConflictHandling(string rootFolder, string solutionName, List<string> warnings)
+    {
+        var handlerPath = $"src/{solutionName}.WebApi/Infrastructure/GlobalExceptionHandler.cs";
+        var handlerFile = Path.Combine(rootFolder, handlerPath);
+        if (!File.Exists(handlerFile)) return null;
+        var handler = File.ReadAllText(handlerFile);
+        if (handler.Contains(SolutionTemplates.ConflictHandlingMarker, StringComparison.Ordinal)) return null;
+
+        var at = handler.IndexOf(SolutionTemplates.ConflictHandlingAnchor, StringComparison.Ordinal);
+        var lineStart = at < 0 ? -1 : handler.LastIndexOf('\n', at) + 1;
+        if (at < 0 || handler[lineStart..at].Any(c => !char.IsWhiteSpace(c)))
+        {
+            warnings.Add($"{handlerPath}: answer 409 for ConflictException (records changed by someone else since they were read).");
+            return null;
+        }
+        handler = handler.Insert(lineStart, SolutionTemplates.ConflictHandlingCase(handler[lineStart..at]));
+        File.WriteAllText(handlerFile, handler.ReplaceLineEndings());
+        return handlerPath;
     }
 
     /// <summary>

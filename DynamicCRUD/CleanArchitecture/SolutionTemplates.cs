@@ -29,6 +29,7 @@ public static class SolutionTemplates
         yield return ($"src/{n}.Application/Common/Interfaces/IApplicationDbContext.cs", ApplicationDbContextInterface(n));
         yield return ($"src/{n}.Application/Common/Behaviors/ValidationBehavior.cs", ValidationBehavior(n));
         yield return ($"src/{n}.Application/Common/Exceptions/NotFoundException.cs", NotFoundException(n));
+        yield return (ConflictExceptionPath(n), ConflictException(n));
         yield return ($"src/{n}.Application/Common/Models/PagedResult.cs", PagedResult(n));
         yield return ($"src/{n}.Application/Common/Models/PagedQuery.cs", PagedQuery(n));
         yield return ($"src/{n}.Application/Common/Models/LookupItem.cs", LookupItem(n));
@@ -363,6 +364,32 @@ public static class SolutionTemplates
 
         """;
 
+    public static string ConflictExceptionPath(string n) => $"src/{n}.Application/Common/Exceptions/ConflictException.cs";
+
+    static string ConflictException(string n) => $$"""
+        namespace {{n}}.Application.Common.Exceptions;
+
+        /// <summary>The record changed after the client read it; the API answers 409 instead of overwriting.</summary>
+        public sealed class ConflictException(string entityName, object key)
+            : Exception($"Someone else saved {entityName} {key} after you opened it. Close and reopen it to see their changes, then make yours again.");
+
+        """;
+
+    /// <summary>Present in GlobalExceptionHandler.cs once it answers 409 for conflicts.</summary>
+    public const string ConflictHandlingMarker = "ConflictException";
+
+    /// <summary>The line the conflict case goes in front of, in GlobalExceptionHandler.cs.</summary>
+    public const string ConflictHandlingAnchor = "NotFoundException notFound => new ProblemDetails";
+
+    /// <summary>The switch case that turns a ConflictException into 409 problem details, indented like the anchor.</summary>
+    public static string ConflictHandlingCase(string indent) =>
+        $"{indent}ConflictException conflict => new ProblemDetails\n" +
+        $"{indent}{{\n" +
+        $"{indent}    Status = StatusCodes.Status409Conflict,\n" +
+        $"{indent}    Title = \"This record has changed.\",\n" +
+        $"{indent}    Detail = conflict.Message,\n" +
+        $"{indent}}},\n";
+
     static string PagedResult(string n) => $$"""
         using Microsoft.EntityFrameworkCore;
 
@@ -553,7 +580,7 @@ public static class SolutionTemplates
 
         namespace {{n}}.WebApi.Infrastructure;
 
-        /// <summary>Turns validation and not-found exceptions into 400 and 404 problem details.</summary>
+        /// <summary>Turns validation, conflict and not-found exceptions into 400, 409 and 404 problem details.</summary>
         internal sealed class GlobalExceptionHandler(IProblemDetailsService problemDetailsService) : IExceptionHandler
         {
             public async ValueTask<bool> TryHandleAsync(HttpContext httpContext, Exception exception, CancellationToken cancellationToken)
@@ -567,6 +594,12 @@ public static class SolutionTemplates
                     {
                         Status = StatusCodes.Status400BadRequest,
                         Title = "One or more validation errors occurred.",
+                    },
+                    ConflictException conflict => new ProblemDetails
+                    {
+                        Status = StatusCodes.Status409Conflict,
+                        Title = "This record has changed.",
+                        Detail = conflict.Message,
                     },
                     NotFoundException notFound => new ProblemDetails
                     {

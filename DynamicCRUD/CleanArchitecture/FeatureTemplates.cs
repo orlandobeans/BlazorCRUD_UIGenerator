@@ -68,6 +68,8 @@ public static class FeatureTemplates
                 settings.Append($".HasPrecision({precision}, {p.Scale ?? 0})");
             if (SqlTypeMapper.GetColumnType(p) is { } columnType) settings.Append($".HasColumnType(\"{columnType}\")");
             if (p.IsReadOnly) settings.Append(".ValueGeneratedOnAddOrUpdate()");
+            // Saving checks the row still has the value that was read, so two people can't overwrite each other unseen.
+            if (!p.IsRowVersion && p == e.ConcurrencyProperty) settings.Append(".IsConcurrencyToken()");
             if (settings.Length > 0) lines.Add($"builder.Property(e => e.{p.Name}){settings};");
         }
         if (e.AuditProperty(AuditRole.IsDeleted) is { } isDeleted)
@@ -418,27 +420,55 @@ public static class FeatureTemplates
         var properties = e.UpdateProperties.ToList();
         var validated = new[] { e.Key }.Concat(properties).ToList();
         var audit = Audit(e, users, [AuditRole.ChangedOn, AuditRole.ChangedBy], (p, v) => $"entity.{p.Name} = {v};");
+
+        // Optimistic concurrency: the client sends back the rowversion (or ChangedOn) it read; a record changed since
+        // then is refused with 409 rather than silently overwritten.
+        var token = e.ConcurrencyProperty;
+        var tokenProperty = "";
+        var tokenRule = "";
+        var tokenCheck = "";
+        var save = "await context.SaveChangesAsync(cancellationToken);";
+        var usings = audit.Usings;
+        if (token is not null)
+        {
+            var conflict = $"throw new ConflictException(nameof({e.Name}), request.{e.Key.Name});";
+            var differs = token.ClrType == "byte[]"
+                ? $"!request.{token.Name}.AsSpan().SequenceEqual(entity.{token.Name})"
+                : $"request.{token.Name} != entity.{token.Name}";
+            tokenProperty = $"\n\n    /// <summary>The {token.Name} value read with the record; the update is refused (409) if it has changed since.</summary>\n" +
+                $"    public {token.ClrType}? {token.Name} {{ get; init; }}";
+            if (!token.IsNullable)
+            {
+                tokenRule = $"\n        RuleFor(x => x.{token.Name}).NotNull()\n" +
+                    $"            .WithMessage(\"Send the {token.Name} value you read, so changes made since then aren't overwritten.\");";
+            }
+            tokenCheck = $"\n\n        // Changed by someone else since the client read it.\n        if ({differs})\n        {{\n            {conflict}\n        }}";
+            save = $"try\n        {{\n            await context.SaveChangesAsync(cancellationToken);\n        }}\n" +
+                $"        catch (DbUpdateConcurrencyException)\n        {{\n            {conflict} // changed while this request ran\n        }}";
+            if (!usings.Contains("Microsoft.EntityFrameworkCore")) usings += "\nusing Microsoft.EntityFrameworkCore;";
+        }
+
         return $$"""
             {{Header}}
             using FluentValidation;
             using {{n}}.Application.Common.Exceptions;
             using {{n}}.Application.Common.Interfaces;
             using {{n}}.Domain.Entities;
-            using MediatR;{{audit.Usings}}
+            using MediatR;{{usings}}
 
             namespace {{n}}.Application.Features.{{e.PluralName}}.Commands;
 
             public sealed record Update{{e.Name}}Command : IRequest
             {
                 public {{e.Key.ClrType}} {{e.Key.Name}} { get; init; }{{e.Key.Initializer}}
-            {{Join(properties, p => $"public {p.TypeName} {p.Name} {{ get; init; }}{p.Initializer}", 4)}}
+            {{Join(properties, p => $"public {p.TypeName} {p.Name} {{ get; init; }}{p.Initializer}", 4)}}{{tokenProperty}}
             }
 
             public sealed class Update{{e.Name}}CommandValidator : AbstractValidator<Update{{e.Name}}Command>
             {
                 public Update{{e.Name}}CommandValidator()
                 {
-            {{Join(ValidationRules(validated), l => l, 8)}}
+            {{Join(ValidationRules(validated), l => l, 8)}}{{tokenRule}}
                 }
             }
 
@@ -448,11 +478,11 @@ public static class FeatureTemplates
                 public async Task Handle(Update{{e.Name}}Command request, CancellationToken cancellationToken)
                 {{{audit.Now}}
                     var entity = await context.Set<{{e.Name}}>().FindAsync([request.{{e.Key.Name}}], cancellationToken)
-                        ?? throw new NotFoundException(nameof({{e.Name}}), request.{{e.Key.Name}});
+                        ?? throw new NotFoundException(nameof({{e.Name}}), request.{{e.Key.Name}});{{tokenCheck}}
 
             {{Join(properties.Select(p => $"entity.{p.Name} = request.{p.Name};").Concat(audit.Lines), l => l, 8)}}
 
-                    await context.SaveChangesAsync(cancellationToken);
+                    {{save}}
                 }
             }
 

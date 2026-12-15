@@ -135,6 +135,10 @@ Generate the users table first, then (re)generate the tables that refer to it; t
 
 Columns named like secrets (`...Password`, `...PasswordHash`, `...Secret`, `...Token`, `...ApiKey`, `AppKey`, `ResetCode`, `ActivationCode`, `Salt`, `SecurityStamp`...) stay mapped, so saving a record keeps them, but they are left out of the DTOs, commands, search, sorting and the UI: the API never sends or accepts them.
 
+### Edits by two people at once
+
+When a table has a `rowversion` (`timestamp`) column, or else a `ChangedOn` audit column, an update must send back the value it read with the record. If the record was saved by someone else since then, the API answers **409** ("This record has changed.") instead of overwriting their changes, and the UI's edit dialog shows that message; closing and reopening the record shows the latest version. `ChangedOn` becomes an EF concurrency token, so a save that races another one is refused as well. Tables with neither column keep last-save-wins. Deletes are not checked. Existing solutions get `ConflictException` and the 409 case in `GlobalExceptionHandler.cs` the next time such a table is generated.
+
 ### Authentication (optional)
 
 `IncludeAuth` (the *Add authentication* checkbox) adds sign-in to the API and, when it is generated, the UI:

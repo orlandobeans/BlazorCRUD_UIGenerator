@@ -53,6 +53,13 @@ public sealed class EntityDefinition
 
     public bool HasAuditColumns => Properties.Any(p => p.Audit != AuditRole.None);
 
+    /// <summary>
+    /// The column that shows whether a record changed after a client read it: a rowversion column, else the ChangedOn
+    /// audit column. Updates must send back the value they read, and are refused (409) when it no longer matches.
+    /// </summary>
+    public PropertyDefinition? ConcurrencyProperty =>
+        Properties.FirstOrDefault(p => p.IsRowVersion) ?? AuditProperty(AuditRole.ChangedOn);
+
     /// <summary>"Who" columns that can't hold the signed-in user (not text), so they are left as they are.</summary>
     public IEnumerable<PropertyDefinition> UnfilledUserColumns => Properties.Where(p => p.IsAuditUser && !p.IsString);
 

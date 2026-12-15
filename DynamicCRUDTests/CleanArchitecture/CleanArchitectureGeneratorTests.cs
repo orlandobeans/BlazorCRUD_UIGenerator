@@ -593,6 +593,85 @@ public sealed class CleanArchitectureGeneratorTests : IDisposable
         return entity!;
     }
 
+    [Fact]
+    public void Generate_TableWithChangedOn_RefusesStaleUpdates()
+    {
+        CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", Entity("Region", "Regions", "dbo.Region",
+        [
+            Column("Id", "int", required: true, key: true, identity: true),
+            Column("Name", "nvarchar", 100, required: true),
+            Column("ChangedOn", "datetime2", 8, required: true),
+        ]), null);
+
+        Assert.Contains("builder.Property(e => e.ChangedOn).IsConcurrencyToken();",
+            Read("src/Crm.Infrastructure/Persistence/Configurations/RegionConfiguration.cs"));
+        var update = Read("src/Crm.Application/Features/Regions/Commands/UpdateRegionCommand.cs");
+        Assert.Contains("public DateTime? ChangedOn { get; init; }", update);
+        Assert.Contains("RuleFor(x => x.ChangedOn).NotNull()", update);
+        Assert.Contains("if (request.ChangedOn != entity.ChangedOn)", update);
+        Assert.Contains("catch (DbUpdateConcurrencyException)", update);
+        Assert.Equal(2, Count(update, "throw new ConflictException(nameof(Region), request.Id);"));
+        Assert.Contains("using Microsoft.EntityFrameworkCore;", update);
+        Assert.Contains("ConflictException conflict =>", Read("src/Crm.WebApi/Infrastructure/GlobalExceptionHandler.cs"));
+        Assert.True(File.Exists(Path.Combine(_root, "src/Crm.Application/Common/Exceptions/ConflictException.cs")));
+    }
+
+    [Fact]
+    public void Generate_TableWithRowVersion_ComparesTheBytes()
+    {
+        CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", Entity("Note", "Notes", "dbo.Note",
+        [
+            Column("Id", "int", required: true, key: true, identity: true),
+            Column("Title", "nvarchar", 100, required: true),
+            Column("ChangedOn", "datetime2", 8, required: true),
+            Column("Version", "timestamp", 8, required: true),
+        ]), null);
+
+        var configuration = Read("src/Crm.Infrastructure/Persistence/Configurations/NoteConfiguration.cs");
+        Assert.Contains(".IsRowVersion()", configuration);
+        Assert.DoesNotContain("IsConcurrencyToken", configuration);
+        var update = Read("src/Crm.Application/Features/Notes/Commands/UpdateNoteCommand.cs");
+        Assert.Contains("public byte[]? Version { get; init; }", update);
+        Assert.Contains("if (!request.Version.AsSpan().SequenceEqual(entity.Version))", update);
+        Assert.DoesNotContain("request.ChangedOn", update);
+    }
+
+    [Fact]
+    public void Generate_TableWithoutVersionColumn_UpdatesAsBefore()
+    {
+        CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", Account(), null);
+
+        var update = Read("src/Crm.Application/Features/Accounts/Commands/UpdateAccountCommand.cs");
+        Assert.DoesNotContain("ConflictException", update);
+        Assert.Contains("    await context.SaveChangesAsync(cancellationToken);", update);
+    }
+
+    [Fact]
+    public void Generate_ExistingExceptionHandler_GetsTheConflictCaseOnce()
+    {
+        CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", Account(), null);
+        var handlerFile = Path.Combine(_root, "src/Crm.WebApi/Infrastructure/GlobalExceptionHandler.cs");
+        // As generated before conflicts were checked.
+        var old = System.Text.RegularExpressions.Regex.Replace(File.ReadAllText(handlerFile),
+            @"[ ]*ConflictException conflict => new ProblemDetails\s*\{[^}]*\},\r?\n", "");
+        File.WriteAllText(handlerFile, old);
+        Assert.DoesNotContain("ConflictException", old);
+
+        var region = Entity("Region", "Regions", "dbo.Region",
+        [
+            Column("Id", "int", required: true, key: true, identity: true),
+            Column("ChangedOn", "datetime2", 8, required: true),
+        ]);
+        var first = CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", region, null);
+        var second = CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", region, null);
+
+        Assert.Contains("src/Crm.WebApi/Infrastructure/GlobalExceptionHandler.cs", first.Overwritten);
+        Assert.DoesNotContain("src/Crm.WebApi/Infrastructure/GlobalExceptionHandler.cs", second.Overwritten);
+        var handler = File.ReadAllText(handlerFile);
+        Assert.Equal(1, Count(handler, "ConflictException conflict =>"));
+        Assert.True(handler.IndexOf("ConflictException conflict") < handler.IndexOf("NotFoundException notFound"));
+    }
+
     private static EntityDefinition Account() => Entity("Account", "Accounts", "dbo.Account",
     [
         Column("Id", "int", required: true, key: true, identity: true),
