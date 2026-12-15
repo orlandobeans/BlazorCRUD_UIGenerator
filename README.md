@@ -96,15 +96,26 @@ Add a `CleanArchitecture` section to the project's entry in `projectMappings.jso
     "RootFolder": "C:\\source\\CrmCleanArch",
     "DbContextName": "CrmDbContext",
     "IncludeBlazorUi": true,
-    "UiTemplateFolder": "C:\\source\\BlazorBlueprint"
+    "UiTemplateFolder": "C:\\source\\BlazorBlueprint",
+    "IncludeAuth": true
 }
 ```
 
-`UiTemplateFolder` is the UI template: a solution folder with a `src\*.WebUI` project (such as BlazorBlueprint), or that project's folder itself. The generator copies its theme (`Shared/CustomTheme.cs`), stylesheets (Tailwind, Metronic, app and site CSS), KeenIcons, logo and favicon, and its `SidebarLink` / `SidebarGroup` components, renaming their namespace. It generates the rest to match the template's conventions: the Metronic sidebar and header layout, and MudBlazor list pages with add/edit dialogs. The template's authentication, tenancy and other app features are not copied. Copied files are written once, like the other solution files, so later changes to the template are not picked up by an existing solution.
+`UiTemplateFolder` is the UI template: a solution folder with a `src\*.WebUI` project (such as BlazorBlueprint), or that project's folder itself. The generator copies its theme (`Shared/CustomTheme.cs`), stylesheets (Tailwind, Metronic, app and site CSS), KeenIcons, logo and favicon, and its `SidebarLink` / `SidebarGroup` components, renaming their namespace. It generates the rest to match the template's conventions: the Metronic sidebar and header layout, and MudBlazor list pages with add/edit dialogs. The template's tenancy and other app features are not copied; sign-in is generated separately (see Authentication below). Copied files are written once, like the other solution files, so later changes to the template are not picked up by an existing solution.
 
 The UI's sidebar finds list pages by their `[EntityPage]` attribute and its API clients are registered by scanning, so new tables need no edits there either. Turning the UI on for an existing API solution adds the `.WebUI` project to the `.slnx` and makes the WebApi project serve it (a project reference, `UseBlazorFrameworkFiles`, `UseStaticFiles` and an `index.html` fallback).
 
-The templates are plain C# in `DynamicCRUD/CleanArchitecture` (`SolutionTemplates.cs`, `FeatureTemplates.cs`, and `UiSolutionTemplates.cs` / `UiFeatureTemplates.cs` for the UI), so they can be changed without Visual Studio's T4 tooling.
+### Authentication (optional)
+
+`IncludeAuth` (the *Add authentication* checkbox) adds sign-in to the API and, when it is generated, the UI:
+
+* **API** – ASP.NET Core Identity on the database's existing `AspNet*` tables (created on first start when the database has none), through its own `AuthDbContext` in `Infrastructure/Identity`. `/api/auth` signs in with an email address or user name, issues JWT access tokens (15 minutes) and rotating refresh tokens (14 days, stored hashed in `AspNetUserTokens`), registers users, and handles Google and Microsoft sign-in. Every other endpoint requires a signed-in user (`MapControllers().RequireAuthorization()`), and Scalar gets an *Authorize* button.
+* **UI** – login, register and external sign-in pages in a sidebar-free layout, a user menu with *Sign out* in the header, and a token handler that adds the access token to API calls and refreshes it before it expires. Every page requires a signed-in user (`Pages/_Imports.razor`).
+* **Secrets** – the generator adds a random JWT signing key and an admin user (`admin@<solution>.local`, random password) to the WebApi project's user secrets; the admin is created in the `Admin` role when the API first starts. Existing secrets are never replaced. Google and Microsoft sign-in turn on when their client id and secret are added to user secrets (see the generated README).
+
+Authentication can be turned on for an existing solution: the Infrastructure project and the WebApi `Program.cs` are patched once, and the UI's `Program.cs`, `App.razor`, `Topbar.razor` and project file are replaced only if they are unchanged since they were generated (edited ones are listed as warnings for you to update by hand).
+
+The templates are plain C# in `DynamicCRUD/CleanArchitecture` (`SolutionTemplates.cs`, `FeatureTemplates.cs`, `UiSolutionTemplates.cs` / `UiFeatureTemplates.cs` for the UI, and `AuthTemplates.cs` / `UiAuthTemplates.cs` for authentication), so they can be changed without Visual Studio's T4 tooling.
 
 ## Files Created
 

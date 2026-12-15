@@ -33,7 +33,8 @@
             "SolutionName": "Crm",
             "RootFolder": "C:\\Users\\orlan\\source\\CrmCleanArch",
             "DbContextName": "CrmDbContext",
-            "UiTemplateFolder": "C:\\Users\\orlan\\source\\BlazorBlueprint"
+            "UiTemplateFolder": "C:\\Users\\orlan\\source\\BlazorBlueprint",
+            "IncludeAuth": true
           }
         }
     ]

@@ -26,6 +26,11 @@ public class CleanArchitectureMapping
     /// src\*.WebUI, or the WebUI project folder itself). Its theme, styles, icons and sidebar components are copied.
     /// </summary>
     public string? UiTemplateFolder { get; set; }
+    /// <summary>
+    /// Add sign-in: ASP.NET Core Identity on the AspNet* tables, JWT for the API, login and register pages in the UI,
+    /// optional Google and Microsoft accounts and a seeded admin user. Defaults to false.
+    /// </summary>
+    public bool? IncludeAuth { get; set; }
 }
 
 public class Namespaces

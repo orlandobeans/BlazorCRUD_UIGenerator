@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
 namespace DynamicCRUD.CleanArchitecture;
@@ -8,7 +9,8 @@ public sealed record GenerationResult(
     IReadOnlyList<string> Overwritten,
     IReadOnlyList<string> KeptExisting,
     string? UserSecretsPath,
-    IReadOnlyList<string> Warnings);
+    IReadOnlyList<string> Warnings,
+    IReadOnlyList<string>? Notes = null);
 
 /// <summary>
 /// Writes a Clean Architecture Web API (Domain, Application, Infrastructure, WebApi) for a table, and optionally a
@@ -21,6 +23,9 @@ public static partial class CleanArchitectureGenerator
     private static partial Regex NamespacePattern();
 
     const string HostingMarker = "UseBlazorFrameworkFiles";
+
+    /// <summary>Where user secrets are stored. Null means the user's profile, as `dotnet user-secrets` does; tests set a temp folder.</summary>
+    public static string? UserSecretsRoot { get; set; }
 
     public static string? Validate(string? solutionName, string? rootFolder, string? dbContextName)
     {
@@ -50,9 +55,13 @@ public static partial class CleanArchitectureGenerator
     /// Required when <paramref name="includeUi"/> is true: the UI template (for example C:\source\BlazorBlueprint) whose
     /// theme, stylesheets, icons and sidebar components are copied into the WebUI project.
     /// </param>
+    /// <param name="includeAuth">
+    /// Adds sign-in (ASP.NET Core Identity, JWT, Google and Microsoft accounts, a seeded admin) to the API, and to the UI
+    /// when it is generated. Can be turned on for an existing solution.
+    /// </param>
     public static GenerationResult Generate(
         string solutionName, string rootFolder, string dbContextName, EntityDefinition entity, string? connectionString,
-        bool includeUi = false, string? uiTemplateFolder = null)
+        bool includeUi = false, string? uiTemplateFolder = null, bool includeAuth = false)
     {
         var error = Validate(solutionName, rootFolder, dbContextName);
         if (error is not null) throw new ArgumentException(error);
@@ -68,16 +77,27 @@ public static partial class CleanArchitectureGenerator
         var overwritten = new List<string>();
         var kept = new List<string>();
         var warnings = new List<string>();
+        var notes = new List<string>();
         string? secretsPath = null;
 
         var webApiProject = Path.Combine(rootFolder, "src", $"{solutionName}.WebApi", $"{solutionName}.WebApi.csproj");
         var isNewWebApi = !File.Exists(webApiProject);
         var userSecretsId = Guid.NewGuid().ToString();
+        var isNewUi = !File.Exists(Path.Combine(rootFolder, UiSolutionTemplates.ProjectPath(solutionName)));
 
         var solutionFiles = SolutionTemplates.All(solutionName, dbContextName, userSecretsId, includeUi);
         if (includeUi)
         {
-            solutionFiles = solutionFiles.Concat(UiSolutionTemplates.All(solutionName));
+            // A new UI is written with sign-in already in place; an existing one is upgraded below.
+            solutionFiles = solutionFiles.Concat(UiSolutionTemplates.All(solutionName, includeAuth && isNewUi));
+        }
+        if (includeAuth)
+        {
+            solutionFiles = solutionFiles.Concat(AuthTemplates.All(solutionName));
+            if (includeUi)
+            {
+                solutionFiles = solutionFiles.Concat(UiAuthTemplates.All(solutionName));
+            }
         }
         foreach (var (path, content) in solutionFiles)
         {
@@ -102,7 +122,10 @@ public static partial class CleanArchitectureGenerator
             {
                 // The solution existed before the UI was first generated: it now lists the WebUI project too.
                 MarkChanged($"{solutionName}.slnx");
-                AppendToReadme(rootFolder, SolutionTemplates.ReadmeUi(solutionName));
+                if (AppendToReadme(rootFolder, "## Blazor UI", SolutionTemplates.ReadmeUi(solutionName)))
+                {
+                    MarkChanged("README.md");
+                }
             }
 
             foreach (var path in HostUiInWebApi(rootFolder, solutionName, warnings))
@@ -111,9 +134,57 @@ public static partial class CleanArchitectureGenerator
             }
         }
 
+        if (includeAuth)
+        {
+            foreach (var path in AddAuthToWebApi(rootFolder, solutionName, warnings))
+            {
+                MarkChanged(path);
+            }
+
+            if (includeUi && !isNewUi)
+            {
+                foreach (var path in AddAuthToExistingUi(rootFolder, solutionName, warnings))
+                {
+                    MarkChanged(path);
+                }
+            }
+
+            if (AppendToReadme(rootFolder, "## Authentication", AuthTemplates.Readme(solutionName)))
+            {
+                MarkChanged("README.md");
+            }
+        }
+
+        var secrets = new Dictionary<string, string>();
         if (isNewWebApi && !string.IsNullOrWhiteSpace(connectionString))
         {
-            secretsPath = WriteUserSecret(userSecretsId, "ConnectionStrings:DefaultConnection", connectionString);
+            secrets["ConnectionStrings:DefaultConnection"] = connectionString;
+        }
+        if (includeAuth)
+        {
+            // Only added when missing, so regenerating never changes a key or the admin password.
+            secrets["Jwt:Key"] = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(64));
+            secrets["Accounts:AdminEmail"] = $"admin@{solutionName.ToLowerInvariant()}.local";
+            secrets["Accounts:AdminPassword"] = GeneratePassword();
+        }
+        if (secrets.Count > 0)
+        {
+            var secretsId = isNewWebApi ? userSecretsId : ReadUserSecretsId(webApiProject);
+            if (secretsId is null)
+            {
+                warnings.Add($"src/{solutionName}.WebApi/{solutionName}.WebApi.csproj has no <UserSecretsId>, so these settings " +
+                    $"were not stored: {string.Join(", ", secrets.Keys)}.");
+            }
+            else
+            {
+                var (path, added) = AddUserSecrets(secretsId, secrets, overwrite: isNewWebApi ? ["ConnectionStrings:DefaultConnection"] : []);
+                if (added.Count > 0) secretsPath = path;
+                if (added.Contains("Accounts:AdminEmail"))
+                {
+                    notes.Add($"An admin user ({secrets["Accounts:AdminEmail"]}) is created when the API first starts. Its password " +
+                        $"is in user secrets (Accounts:AdminPassword): dotnet user-secrets list --project src/{solutionName}.WebApi");
+                }
+            }
         }
 
         foreach (var (path, content) in FeatureFiles(solutionName, entity, includeUi))
@@ -123,7 +194,7 @@ public static partial class CleanArchitectureGenerator
             Write(fullPath, content);
         }
 
-        return new GenerationResult(created, overwritten, kept, secretsPath, warnings);
+        return new GenerationResult(created, overwritten, kept, secretsPath, warnings, notes);
 
         // A kept solution file that was edited counts as overwritten; one created in this run stays "created".
         void MarkChanged(string path)
@@ -167,21 +238,101 @@ public static partial class CleanArchitectureGenerator
         var program = File.ReadAllText(programFile);
         if (!program.Contains(HostingMarker, StringComparison.Ordinal))
         {
-            const string anchor = "app.MapControllers();";
-            var at = program.IndexOf(anchor, StringComparison.Ordinal);
-            if (at < 0)
+            // The API may already require sign-in on its controllers (authentication added before the UI).
+            var anchor = new[] { "app.MapControllers();", "app.MapControllers().RequireAuthorization();" }
+                .FirstOrDefault(a => program.Contains(a, StringComparison.Ordinal));
+            if (anchor is null)
             {
                 warnings.Add($"{programPath}: add app.UseBlazorFrameworkFiles(), app.UseStaticFiles() and " +
                     "app.MapFallbackToFile(\"index.html\") so the API serves the UI.");
             }
             else
             {
-                program = program.Remove(at, anchor.Length).Insert(at, SolutionTemplates.WebApiUiHostingPipeline().TrimEnd());
+                var at = program.IndexOf(anchor, StringComparison.Ordinal);
+                var pipeline = SolutionTemplates.WebApiUiHostingPipeline().TrimEnd().Replace("app.MapControllers();", anchor);
+                program = program.Remove(at, anchor.Length).Insert(at, pipeline);
                 File.WriteAllText(programFile, program.ReplaceLineEndings());
                 changed.Add(programPath);
             }
         }
 
+        return changed;
+    }
+
+    /// <summary>
+    /// Adds sign-in to the API, once: the Identity, JWT bearer and external provider packages in the Infrastructure project,
+    /// and the registration, middleware, RequireAuthorization and startup seeding in Program.cs. Returns the files it changed.
+    /// </summary>
+    static IEnumerable<string> AddAuthToWebApi(string rootFolder, string solutionName, List<string> warnings)
+    {
+        var changed = new List<string>();
+
+        var projectPath = $"src/{solutionName}.Infrastructure/{solutionName}.Infrastructure.csproj";
+        var projectFile = Path.Combine(rootFolder, projectPath);
+        var project = File.ReadAllText(projectFile);
+        if (!project.Contains(AuthTemplates.InfrastructureMarker, StringComparison.Ordinal))
+        {
+            var end = project.LastIndexOf("</Project>", StringComparison.Ordinal);
+            if (end < 0)
+            {
+                warnings.Add($"{projectPath}: add the Microsoft.AspNetCore.App framework reference and the Identity, JWT bearer, " +
+                    "Google and MicrosoftAccount packages.");
+            }
+            else
+            {
+                File.WriteAllText(projectFile, project.Insert(end, AuthTemplates.InfrastructureItems()).ReplaceLineEndings());
+                changed.Add(projectPath);
+            }
+        }
+
+        var programPath = $"src/{solutionName}.WebApi/Program.cs";
+        var programFile = Path.Combine(rootFolder, programPath);
+        var program = File.ReadAllText(programFile);
+        if (!program.Contains(AuthTemplates.ProgramMarker, StringComparison.Ordinal))
+        {
+            foreach (var (anchor, replacement, manual) in AuthTemplates.ProgramEdits(solutionName))
+            {
+                var at = program.IndexOf(anchor, StringComparison.Ordinal);
+                if (at < 0)
+                {
+                    warnings.Add($"{programPath}: {manual}.");
+                    continue;
+                }
+                program = program.Remove(at, anchor.Length).Insert(at, replacement);
+            }
+            File.WriteAllText(programFile, program.ReplaceLineEndings());
+            changed.Add(programPath);
+        }
+
+        return changed;
+    }
+
+    /// <summary>
+    /// Switches an existing WebUI to sign-in: each shell file (project, Program.cs, App.razor, Topbar.razor) that still
+    /// matches what the generator wrote without sign-in is replaced by its sign-in version. Edited files are reported, not
+    /// touched. Returns the files it changed.
+    /// </summary>
+    static IEnumerable<string> AddAuthToExistingUi(string rootFolder, string solutionName, List<string> warnings)
+    {
+        var changed = new List<string>();
+        foreach (var (path, withoutAuth, withAuth) in UiSolutionTemplates.AuthVariants(solutionName))
+        {
+            var fullPath = Path.Combine(rootFolder, path);
+            if (!File.Exists(fullPath)) continue;
+
+            var current = File.ReadAllText(fullPath).ReplaceLineEndings("\n");
+            if (current == withAuth.ReplaceLineEndings("\n")) continue;
+            if (current == withoutAuth.ReplaceLineEndings("\n"))
+            {
+                Write(fullPath, withAuth);
+                changed.Add(path);
+            }
+            else
+            {
+                warnings.Add($"{path} was edited after it was generated, so sign-in was not added to it. Compare it with a " +
+                    "freshly generated solution that has authentication on.");
+            }
+        }
         return changed;
     }
 
@@ -201,13 +352,13 @@ public static partial class CleanArchitectureGenerator
         return true;
     }
 
-    static void AppendToReadme(string rootFolder, string section)
+    /// <summary>Appends a section to the README unless its heading is already there. Returns true when the file changed.</summary>
+    static bool AppendToReadme(string rootFolder, string heading, string section)
     {
         var readmePath = Path.Combine(rootFolder, "README.md");
-        if (File.Exists(readmePath) && !File.ReadAllText(readmePath).Contains("## Blazor UI"))
-        {
-            File.AppendAllText(readmePath, section.ReplaceLineEndings());
-        }
+        if (!File.Exists(readmePath) || File.ReadAllText(readmePath).Contains(heading)) return false;
+        File.AppendAllText(readmePath, section.ReplaceLineEndings());
+        return true;
     }
 
     static void Write(string fullPath, string content)
@@ -216,16 +367,61 @@ public static partial class CleanArchitectureGenerator
         File.WriteAllText(fullPath, content.ReplaceLineEndings());
     }
 
-    /// <summary>Stores a value where `dotnet user-secrets` keeps it, so the connection string stays out of the generated source.</summary>
-    static string WriteUserSecret(string userSecretsId, string key, string value)
+    /// <summary>
+    /// Stores values where `dotnet user-secrets` keeps them, so secrets stay out of the generated source. Existing values are
+    /// kept unless their key is in <paramref name="overwrite"/>. Returns the file and the keys it wrote.
+    /// </summary>
+    static (string Path, IReadOnlyList<string> Added) AddUserSecrets(
+        string userSecretsId, IReadOnlyDictionary<string, string> values, IReadOnlyCollection<string> overwrite)
     {
-        var folder = OperatingSystem.IsWindows()
-            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Microsoft", "UserSecrets", userSecretsId)
-            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".microsoft", "usersecrets", userSecretsId);
+        var folder = UserSecretsRoot is not null
+            ? Path.Combine(UserSecretsRoot, userSecretsId)
+            : OperatingSystem.IsWindows()
+                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Microsoft", "UserSecrets", userSecretsId)
+                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".microsoft", "usersecrets", userSecretsId);
         Directory.CreateDirectory(folder);
         var path = Path.Combine(folder, "secrets.json");
-        var json = JsonSerializer.Serialize(new Dictionary<string, string> { [key] = value }, new JsonSerializerOptions { WriteIndented = true });
-        File.WriteAllText(path, json);
-        return path;
+
+        var secrets = File.Exists(path)
+            ? JsonNode.Parse(File.ReadAllText(path)) as JsonObject ?? new JsonObject()
+            : new JsonObject();
+
+        var added = new List<string>();
+        foreach (var (key, value) in values)
+        {
+            if (!overwrite.Contains(key) && HasSecret(secrets, key)) continue;
+            secrets[key] = value;
+            added.Add(key);
+        }
+
+        if (added.Count > 0)
+        {
+            File.WriteAllText(path, secrets.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+        }
+        return (path, added);
     }
+
+    /// <summary>A key is set either flat ("Jwt:Key", as dotnet user-secrets writes it) or nested ({"Jwt": {"Key": ...}}).</summary>
+    static bool HasSecret(JsonObject secrets, string key)
+    {
+        if (secrets.ContainsKey(key)) return true;
+        JsonNode? node = secrets;
+        foreach (var part in key.Split(':'))
+        {
+            node = node is JsonObject obj && obj.TryGetPropertyValue(part, out var child) ? child : null;
+            if (node is null) return false;
+        }
+        return true;
+    }
+
+    static string? ReadUserSecretsId(string projectFile) =>
+        File.Exists(projectFile) ? UserSecretsIdPattern().Match(File.ReadAllText(projectFile)) is { Success: true } m ? m.Groups[1].Value.Trim() : null : null;
+
+    [GeneratedRegex(@"<UserSecretsId>([^<]+)</UserSecretsId>")]
+    private static partial Regex UserSecretsIdPattern();
+
+    /// <summary>A random password that meets ASP.NET Core Identity's default rules (upper, lower, digit, symbol, 6+ chars).</summary>
+    static string GeneratePassword() =>
+        Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(15))
+            .Replace('+', 'x').Replace('/', 'y') + "aA1!";
 }

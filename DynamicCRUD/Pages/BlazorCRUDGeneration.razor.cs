@@ -56,6 +56,7 @@ public partial class BlazorCRUDGeneration : ComponentBase
     public string? CleanDbContextName { get; set; } = "ApplicationDbContext";
     private bool CleanIncludeUi { get; set; } = true;
     public string? CleanUiTemplateFolder { get; set; }
+    private bool CleanIncludeAuth { get; set; }
     private IReadOnlyList<string> filesToOverwrite = Array.Empty<string>();
     private GenerationResult? cleanResult;
     protected override async Task OnInitializedAsync()
@@ -186,6 +187,7 @@ public partial class BlazorCRUDGeneration : ComponentBase
         CleanDbContextName = cleanArchitecture?.DbContextName ?? "ApplicationDbContext";
         CleanIncludeUi = cleanArchitecture?.IncludeBlazorUi ?? true;
         CleanUiTemplateFolder = cleanArchitecture?.UiTemplateFolder ?? "";
+        CleanIncludeAuth = cleanArchitecture?.IncludeAuth ?? false;
 
         return true;
     }
@@ -590,7 +592,7 @@ public partial class BlazorCRUDGeneration : ComponentBase
         }
         try
         {
-            cleanResult = CleanArchitectureGenerator.Generate(CleanSolutionName!, CleanRootFolder!, CleanDbContextName!, entity, ConnectionString, CleanIncludeUi, CleanUiTemplateFolder);
+            cleanResult = CleanArchitectureGenerator.Generate(CleanSolutionName!, CleanRootFolder!, CleanDbContextName!, entity, ConnectionString, CleanIncludeUi, CleanUiTemplateFolder, CleanIncludeAuth);
         }
         catch (Exception exception)
         {

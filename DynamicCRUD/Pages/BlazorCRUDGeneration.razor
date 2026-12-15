@@ -258,6 +258,12 @@
                 <input class="form-control form-control-sm" type="text" @bind="CleanUiTemplateFolder" id="CleanUiTemplateFolder" />
             </div>
         }
+        <div class="col-12 mt-2">
+            <div class="form-check">
+                <input class="form-check-input" type="checkbox" id="CleanIncludeAuth" @bind="CleanIncludeAuth" />
+                <label class="form-check-label" for="CleanIncludeAuth">Add authentication (Identity on the AspNet* tables, JWT, login and register pages, Google and Microsoft sign-in, seeded admin)</label>
+            </div>
+        </div>
     }
     else
     {
@@ -292,13 +298,21 @@
             {
                 <p>The API also serves the Blazor UI: open <code>http://localhost:5080/@(PluralName?.ToLowerInvariant())</code>.</p>
             }
+            @if (CleanIncludeAuth)
+            {
+                <p>Every API endpoint and UI page now needs a signed-in user; the UI signs in at <code>http://localhost:5080/login</code>.</p>
+            }
             @foreach (var warning in cleanResult.Warnings)
             {
                 <p class="text-warning">@warning</p>
             }
+            @foreach (var note in cleanResult.Notes ?? [])
+            {
+                <p>@note</p>
+            }
             @if (cleanResult.UserSecretsPath != null)
             {
-                <p>The connection string was stored in user secrets for the WebApi project (<code>@cleanResult.UserSecretsPath</code>), not in the generated source.</p>
+                <p>Secrets (connection string, JWT signing key, admin password) were stored in user secrets for the WebApi project (<code>@cleanResult.UserSecretsPath</code>), not in the generated source.</p>
             }
             <div class="row">
                 <div class="col-4">

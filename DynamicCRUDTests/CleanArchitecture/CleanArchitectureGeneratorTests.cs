@@ -7,11 +7,17 @@ public sealed class CleanArchitectureGeneratorTests : IDisposable
 {
     private readonly string _root = Path.Combine(Path.GetTempPath(), "DynamicCRUDTests", Guid.NewGuid().ToString("N"));
     private readonly string _template = Path.Combine(Path.GetTempPath(), "DynamicCRUDTests", Guid.NewGuid().ToString("N") + "-template");
+    private readonly string _secrets = Path.Combine(Path.GetTempPath(), "DynamicCRUDTests", Guid.NewGuid().ToString("N") + "-secrets");
+
+    // Keeps generated user secrets (JWT key, admin password) out of the real user profile.
+    public CleanArchitectureGeneratorTests() => CleanArchitectureGenerator.UserSecretsRoot = _secrets;
 
     public void Dispose()
     {
         if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);
         if (Directory.Exists(_template)) Directory.Delete(_template, recursive: true);
+        if (Directory.Exists(_secrets)) Directory.Delete(_secrets, recursive: true);
+        CleanArchitectureGenerator.UserSecretsRoot = null;
     }
 
     private static ClientDatabaseColumn Column(string name, string type, int size = 4, bool required = false,
@@ -326,6 +332,113 @@ public sealed class CleanArchitectureGeneratorTests : IDisposable
 
         Assert.Null(template);
         Assert.Contains("wwwroot/css/metronic.css", error);
+    }
+
+    private GenerationResult GenerateWithUiAndAuth() =>
+        CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", Contact(), null,
+            includeUi: true, uiTemplateFolder: CreateUiTemplate(), includeAuth: true);
+
+    private static int Count(string text, string value) => text.Split(value).Length - 1;
+
+    private System.Text.Json.Nodes.JsonObject ReadSecrets() =>
+        (System.Text.Json.Nodes.JsonObject)System.Text.Json.Nodes.JsonNode.Parse(
+            File.ReadAllText(Directory.GetFiles(_secrets, "secrets.json", SearchOption.AllDirectories).Single()))!;
+
+    [Fact]
+    public void Generate_WithAuth_NewSolution_AddsIdentityJwtAndSignInPages()
+    {
+        var result = GenerateWithUiAndAuth();
+
+        Assert.Empty(result.Warnings);
+        Assert.Contains("src/Crm.Infrastructure/Identity/IdentityRegistration.cs", result.Created);
+        Assert.Contains("src/Crm.Infrastructure/Identity/TokenService.cs", result.Created);
+        Assert.Contains("src/Crm.WebApi/Controllers/AuthController.cs", result.Created);
+        Assert.Contains("src/Crm.WebUI/Auth/AuthTokenHandler.cs", result.Created);
+        Assert.Contains("src/Crm.WebUI/Pages/Account/Login.razor", result.Created);
+        Assert.Contains("src/Crm.WebUI/Pages/Account/Register.razor", result.Created);
+
+        var program = Read("src/Crm.WebApi/Program.cs");
+        Assert.Contains("builder.Services.AddIdentityInfrastructure(builder.Configuration);", program);
+        Assert.Contains("app.MapControllers().RequireAuthorization();", program);
+        Assert.Contains("await app.InitializeIdentityAsync();", program);
+        Assert.True(program.IndexOf("app.UseAuthentication();") < program.IndexOf("app.MapControllers()"));
+        Assert.Contains("app.UseBlazorFrameworkFiles();", program);
+        Assert.Contains("Microsoft.AspNetCore.Identity.EntityFrameworkCore", Read("src/Crm.Infrastructure/Crm.Infrastructure.csproj"));
+
+        Assert.Contains("AuthTokenHandler", Read("src/Crm.WebUI/Program.cs"));
+        Assert.Contains("<AuthorizeRouteView", Read("src/Crm.WebUI/App.razor"));
+        Assert.Contains("SignOutAsync", Read("src/Crm.WebUI/Shared/Topbar.razor"));
+        Assert.Contains("Microsoft.AspNetCore.Components.Authorization", Read("src/Crm.WebUI/Crm.WebUI.csproj"));
+        Assert.Contains("@attribute [Authorize]", Read("src/Crm.WebUI/Pages/_Imports.razor"));
+        Assert.Contains("## Authentication", Read("README.md"));
+
+        var secrets = ReadSecrets();
+        Assert.Equal(64, Convert.FromBase64String(secrets["Jwt:Key"]!.GetValue<string>()).Length);
+        Assert.Equal("admin@crm.local", secrets["Accounts:AdminEmail"]!.GetValue<string>());
+        Assert.Contains(result.Notes!, note => note.Contains("admin@crm.local"));
+    }
+
+    [Fact]
+    public void Generate_WithAuth_OnExistingUiSolution_UpgradesUnchangedFilesOnce()
+    {
+        GenerateWithUi();
+        var topbar = Path.Combine(_root, "src/Crm.WebUI/Shared/Topbar.razor");
+        File.AppendAllText(topbar, "@* edited by hand *@");
+
+        var first = GenerateWithUiAndAuth();
+        var key = ReadSecrets()["Jwt:Key"]!.GetValue<string>();
+        var second = GenerateWithUiAndAuth();
+
+        Assert.Contains("src/Crm.WebUI/Program.cs", first.Overwritten);
+        Assert.Contains("src/Crm.WebUI/App.razor", first.Overwritten);
+        Assert.Contains("src/Crm.WebUI/Crm.WebUI.csproj", first.Overwritten);
+        Assert.Contains("src/Crm.WebApi/Program.cs", first.Overwritten);
+        Assert.Contains("src/Crm.Infrastructure/Crm.Infrastructure.csproj", first.Overwritten);
+        Assert.Contains(first.Warnings, w => w.Contains("Topbar.razor"));
+        Assert.DoesNotContain("SignOutAsync", File.ReadAllText(topbar));
+
+        Assert.Contains("src/Crm.WebApi/Program.cs", second.KeptExisting);
+        Assert.Contains("src/Crm.WebUI/Program.cs", second.KeptExisting);
+        Assert.Empty(second.Notes!);
+        Assert.Equal(key, ReadSecrets()["Jwt:Key"]!.GetValue<string>());
+
+        var program = Read("src/Crm.WebApi/Program.cs");
+        Assert.Equal(1, Count(program, "AddIdentityInfrastructure"));
+        Assert.Equal(1, Count(program, "RequireAuthorization"));
+        Assert.Equal(1, Count(program, "UseAuthentication"));
+        Assert.Equal(1, Count(Read("src/Crm.Infrastructure/Crm.Infrastructure.csproj"), "Identity.EntityFrameworkCore"));
+        Assert.Equal(1, Count(Read("README.md"), "## Authentication"));
+    }
+
+    [Fact]
+    public void Generate_AuthBeforeUi_UiHostingKeepsRequireAuthorization()
+    {
+        CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", Contact(), null, includeAuth: true);
+
+        var result = GenerateWithUiAndAuth();
+
+        Assert.Empty(result.Warnings);
+        var program = Read("src/Crm.WebApi/Program.cs");
+        Assert.Contains("app.UseBlazorFrameworkFiles();", program);
+        Assert.Equal(1, Count(program, "app.MapControllers().RequireAuthorization();"));
+        Assert.True(program.IndexOf("app.MapControllers()") < program.IndexOf("app.MapFallbackToFile"));
+        Assert.Contains("<AuthorizeRouteView", Read("src/Crm.WebUI/App.razor"));
+    }
+
+    [Fact]
+    public void Generate_WithAuth_KeepsExistingSecrets()
+    {
+        CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", Contact(), "Server=.;Database=Crm");
+        var secretsFile = Directory.GetFiles(_secrets, "secrets.json", SearchOption.AllDirectories).Single();
+        File.WriteAllText(secretsFile, """{ "ConnectionStrings:DefaultConnection": "Server=.;Database=Crm", "Jwt": { "Key": "mine" } }""");
+
+        CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", Contact(), "Server=other", includeAuth: true);
+
+        var secrets = ReadSecrets();
+        Assert.Equal("Server=.;Database=Crm", secrets["ConnectionStrings:DefaultConnection"]!.GetValue<string>());
+        Assert.Equal("mine", secrets["Jwt"]!["Key"]!.GetValue<string>());
+        Assert.False(secrets.ContainsKey("Jwt:Key"));
+        Assert.True(secrets.ContainsKey("Accounts:AdminPassword"));
     }
 
 

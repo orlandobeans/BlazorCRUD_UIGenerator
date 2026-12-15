@@ -14,13 +14,13 @@ public static class UiSolutionTemplates
 
     public static string ProjectPath(string n) => $"{ProjectFolder(n)}/{n}.WebUI.csproj";
 
-    public static IEnumerable<(string Path, string Content)> All(string n)
+    public static IEnumerable<(string Path, string Content)> All(string n, bool includeAuth = false)
     {
         var web = ProjectFolder(n);
-        yield return (ProjectPath(n), Project());
-        yield return ($"{web}/Program.cs", Program(n));
+        yield return (ProjectPath(n), Project(includeAuth));
+        yield return ($"{web}/Program.cs", Program(n, includeAuth));
         yield return ($"{web}/_Imports.razor", Imports(n));
-        yield return ($"{web}/App.razor", App());
+        yield return ($"{web}/App.razor", App(includeAuth));
         yield return ($"{web}/wwwroot/index.html", IndexHtml(n));
 
         yield return ($"{web}/Common/EntityPageAttribute.cs", EntityPageAttribute(n));
@@ -34,11 +34,24 @@ public static class UiSolutionTemplates
         yield return ($"{web}/Pages/Layout/MainLayout.razor", MainLayout());
         yield return ($"{web}/Pages/Home.razor", Home(n));
         yield return ($"{web}/Shared/Sidebar.razor", Sidebar(n));
-        yield return ($"{web}/Shared/Topbar.razor", Topbar(n));
+        yield return ($"{web}/Shared/Topbar.razor", Topbar(n, includeAuth));
         yield return ($"{web}/Shared/Footer.razor", Footer(n));
     }
 
-    static string Project() => $"""
+    /// <summary>
+    /// WebUI files that differ when authentication is on, as (path, content without auth, content with auth). When auth is
+    /// added to an existing UI, a file still identical to its no-auth version is replaced; an edited one is reported instead.
+    /// </summary>
+    public static IEnumerable<(string Path, string WithoutAuth, string WithAuth)> AuthVariants(string n)
+    {
+        var web = ProjectFolder(n);
+        yield return (ProjectPath(n), Project(false), Project(true));
+        yield return ($"{web}/Program.cs", Program(n, false), Program(n, true));
+        yield return ($"{web}/App.razor", App(false), App(true));
+        yield return ($"{web}/Shared/Topbar.razor", Topbar(n, false), Topbar(n, true));
+    }
+
+    static string Project(bool includeAuth) => $"""
         <Project Sdk="Microsoft.NET.Sdk.BlazorWebAssembly">
 
           <PropertyGroup>
@@ -51,14 +64,17 @@ public static class UiSolutionTemplates
 
           <ItemGroup>
             <PackageReference Include="Microsoft.AspNetCore.Components.WebAssembly" Version="{SolutionTemplates.AspNetCoreVersion}" />
-            <PackageReference Include="MudBlazor" Version="{MudBlazorVersion}" />
+            <PackageReference Include="MudBlazor" Version="{MudBlazorVersion}" />{(includeAuth ? AuthorizationPackage() : "")}
           </ItemGroup>
 
         </Project>
 
         """;
 
-    static string Program(string n) => $$"""
+    static string AuthorizationPackage() =>
+        $"\n    <PackageReference Include=\"Microsoft.AspNetCore.Components.Authorization\" Version=\"{SolutionTemplates.AspNetCoreVersion}\" />";
+
+    static string Program(string n, bool includeAuth) => includeAuth ? ProgramWithAuth(n) : $$"""
         using {{n}}.WebUI;
         using {{n}}.WebUI.ApiClients;
         using {{n}}.WebUI.Services;
@@ -75,6 +91,47 @@ public static class UiSolutionTemplates
 
         // The WebApi project serves this app, so the API is on the same origin.
         builder.Services.AddScoped(_ => new HttpClient { BaseAddress = new Uri(builder.HostEnvironment.BaseAddress) });
+        builder.Services.AddApiClients();
+
+        builder.Services.AddScoped<LayoutState>();
+
+        await builder.Build().RunAsync();
+
+        """;
+
+    static string ProgramWithAuth(string n) => $$"""
+        using {{n}}.WebUI;
+        using {{n}}.WebUI.ApiClients;
+        using {{n}}.WebUI.Auth;
+        using {{n}}.WebUI.Services;
+        using Microsoft.AspNetCore.Components.Authorization;
+        using Microsoft.AspNetCore.Components.Web;
+        using Microsoft.AspNetCore.Components.WebAssembly.Hosting;
+        using MudBlazor.Services;
+
+        var builder = WebAssemblyHostBuilder.CreateDefault(args);
+
+        builder.RootComponents.Add<App>("#app");
+        builder.RootComponents.Add<HeadOutlet>("head::after");
+
+        builder.Services.AddMudServices();
+
+        // Sign-in: the API issues JWT access tokens and refresh tokens (see the Auth folder).
+        builder.Services.AddAuthorizationCore();
+        builder.Services.AddCascadingAuthenticationState();
+        builder.Services.AddScoped<TokenStore>();
+        builder.Services.AddScoped<AuthService>();
+        builder.Services.AddScoped<JwtAuthenticationStateProvider>();
+        builder.Services.AddScoped<AuthenticationStateProvider>(sp => sp.GetRequiredService<JwtAuthenticationStateProvider>());
+        builder.Services.AddScoped<AuthTokenHandler>();
+
+        // The WebApi project serves this app, so the API is on the same origin. Requests carry the signed-in user's token.
+        builder.Services.AddScoped(sp =>
+        {
+            var handler = sp.GetRequiredService<AuthTokenHandler>();
+            handler.InnerHandler = new HttpClientHandler();
+            return new HttpClient(handler) { BaseAddress = new Uri(builder.HostEnvironment.BaseAddress) };
+        });
         builder.Services.AddApiClients();
 
         builder.Services.AddScoped<LayoutState>();
@@ -103,10 +160,37 @@ public static class UiSolutionTemplates
 
         """;
 
-    static string App() => """
+    static string App(bool includeAuth) => includeAuth ? AppWithAuth() : """
         <Router AppAssembly="@typeof(App).Assembly">
             <Found Context="routeData">
                 <RouteView RouteData="@routeData" DefaultLayout="@typeof(MainLayout)" />
+            </Found>
+            <NotFound>
+                <PageTitle>Not found</PageTitle>
+                <LayoutView Layout="@typeof(MainLayout)">
+                    <MudAlert Severity="Severity.Warning">Sorry, there's nothing at this address.</MudAlert>
+                </LayoutView>
+            </NotFound>
+        </Router>
+
+        """;
+
+    static string AppWithAuth() => """
+        @using Microsoft.AspNetCore.Components.Authorization
+
+        <Router AppAssembly="@typeof(App).Assembly">
+            <Found Context="routeData">
+                @* Pages need a signed-in user (Pages/_Imports.razor adds [Authorize]); the sign-in pages are [AllowAnonymous]. *@
+                <AuthorizeRouteView RouteData="@routeData" DefaultLayout="@typeof(MainLayout)">
+                    <NotAuthorized>
+                        <RedirectToLogin />
+                    </NotAuthorized>
+                    <Authorizing>
+                        <div class="custom-loading-screen">
+                            <div class="loading-spinner"></div>
+                        </div>
+                    </Authorizing>
+                </AuthorizeRouteView>
             </Found>
             <NotFound>
                 <PageTitle>Not found</PageTitle>
@@ -560,8 +644,8 @@ public static class UiSolutionTemplates
 
         """;
 
-    static string Topbar(string n) => $$"""
-        @* Metronic demo1 header, as in the UI template: page title and breadcrumb on the left, actions on the right. *@
+    static string Topbar(string n, bool includeAuth) => $$"""
+        @* Metronic demo1 header, as in the UI template: page title and breadcrumb on the left, actions on the right. *@{{(includeAuth ? TopbarAuthUsings(n) : "")}}
         @inject LayoutState Layout
         @inject NavigationManager Navigation
         @implements IDisposable
@@ -586,7 +670,7 @@ public static class UiSolutionTemplates
                     <MudIconButton Class="mt-header-btn" OnClick="Layout.ToggleDarkMode" aria-label="Toggle dark mode">
                         <i class="@($"ki-filled {(Layout.IsDarkMode ? "ki-sun" : "ki-moon")}")"></i>
                     </MudIconButton>
-                </MudTooltip>
+                </MudTooltip>{{(includeAuth ? TopbarUserMenu() : "")}}
             </div>
         </div>
 
@@ -607,9 +691,50 @@ public static class UiSolutionTemplates
             {
                 Layout.OnChange -= OnChanged;
                 Navigation.LocationChanged -= OnLocationChanged;
-            }
+            }{{(includeAuth ? TopbarAuthCode() : "")}}
         }
 
+        """;
+
+    static string TopbarAuthUsings(string n) => $"""
+
+        @using Microsoft.AspNetCore.Components.Authorization
+        @using {n}.WebUI.Auth
+        @inject AuthService Auth
+        """;
+
+    // The user menu from the UI template's header: initials avatar, name, and Sign out.
+    static string TopbarUserMenu() => """
+
+
+                <AuthorizeView>
+                    <Authorized>
+                        <MudMenu AnchorOrigin="Origin.BottomRight" TransformOrigin="Origin.TopRight">
+                            <ActivatorContent>
+                                <div class="flex items-center gap-2 cursor-pointer ml-1">
+                                    <span class="mt-user-avatar">@Initials(context.User.Identity?.Name)</span>
+                                    <span class="hidden xl:block text-2sm font-medium text-foreground">@context.User.Identity?.Name</span>
+                                </div>
+                            </ActivatorContent>
+                            <ChildContent>
+                                <MudMenuItem OnClick="SignOutAsync" Icon="@Icons.Material.Filled.Logout">Sign out</MudMenuItem>
+                            </ChildContent>
+                        </MudMenu>
+                    </Authorized>
+                </AuthorizeView>
+        """;
+
+    static string TopbarAuthCode() => """
+
+
+            static string Initials(string? name) =>
+                string.IsNullOrWhiteSpace(name) ? "?" : name.Trim()[..1].ToUpperInvariant();
+
+            async Task SignOutAsync()
+            {
+                await Auth.LogoutAsync();
+                Navigation.NavigateTo("login");
+            }
         """;
 
     static string Footer(string n) => $$"""
