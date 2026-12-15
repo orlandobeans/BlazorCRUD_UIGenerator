@@ -8,6 +8,24 @@ public class Project
     public string? DatabaseName { get; set; }
     public Namespaces? Namespaces { get; set; }
     public Folders? Folders { get; set; }
+    public CleanArchitectureMapping? CleanArchitecture { get; set; }
+}
+
+/// <summary>Where the Clean Architecture Web API solution for this database lives.</summary>
+public class CleanArchitectureMapping
+{
+    /// <summary>Root namespace and project-name prefix, e.g. "Crm" gives Crm.Domain, Crm.Application, ...</summary>
+    public string? SolutionName { get; set; }
+    /// <summary>Folder that holds the .slnx file and the src folder. Created if missing.</summary>
+    public string? RootFolder { get; set; }
+    public string? DbContextName { get; set; }
+    /// <summary>Also generate the {SolutionName}.WebUI Blazor WebAssembly UI that calls the API. Defaults to true.</summary>
+    public bool? IncludeBlazorUi { get; set; }
+    /// <summary>
+    /// The UI template the WebUI project is modelled on, e.g. C:\source\BlazorBlueprint (a solution folder with
+    /// src\*.WebUI, or the WebUI project folder itself). Its theme, styles, icons and sidebar components are copied.
+    /// </summary>
+    public string? UiTemplateFolder { get; set; }
 }
 
 public class Namespaces

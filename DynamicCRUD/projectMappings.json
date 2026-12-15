@@ -9,101 +9,32 @@
                 "RepositoryNamespace": "BlazorApp.Template"
             },
             "Folders": {
-                "RazorFolder": "C:\\Users\\MPhil\\source\\repos\\DevelopmentTemplate_24\\BlazorApp.Template\\BlazorApp.Template\\Components\\Pages",
-                "DtoFolder": "C:\\Users\\MPhil\\source\\repos\\DevelopmentTemplate_24\\BlazorApp.Template\\BlazorApp.Template\\DTO",
-                "DataServiceFolder": "C:\\Users\\MPhil\\source\\repos\\DevelopmentTemplate_24\\BlazorApp.Template\\BlazorApp.Template\\Services",
-                "RepositoryFolder": "C:\\Users\\MPhil\\source\\repos\\DevelopmentTemplate_24\\BlazorApp.Template\\BlazorApp.Template\\Repositories"
+                "RazorFolder": "C:\\Users\\orlan\\source\\repos\\DevelopmentTemplate_24\\BlazorApp.Template\\BlazorApp.Template\\Components\\Pages",
+                "DtoFolder": "C:\\Users\\orlan\\source\\repos\\DevelopmentTemplate_24\\BlazorApp.Template\\BlazorApp.Template\\DTO",
+                "DataServiceFolder": "C:\\Users\\orlan\\source\\repos\\DevelopmentTemplate_24\\BlazorApp.Template\\BlazorApp.Template\\Services",
+                "RepositoryFolder": "C:\\Users\\orlan\\source\\repos\\DevelopmentTemplate_24\\BlazorApp.Template\\BlazorApp.Template\\Repositories"
             }
         },
         {
-            "DatabaseName": "VoiceLauncher",
+            "DatabaseName": "Crm",
             "Namespaces": {
                 "RazorNamespace": "RazorClassLibrary",
                 "DtoNamespace": "DataAccessLibrary",
                 "DataServiceNamespace": "DataAccessLibrary",
                 "RepositoryNamespace": "DataAccessLibrary"
             },
-            "Folders": {
-                "RazorFolder": "C:\\Users\\MPhil\\source\\repos\\VoiceLauncherBlazor\\RazorClassLibrary\\Pages",
-                "DtoFolder": "C:\\Users\\MPhil\\source\\repos\\VoiceLauncherBlazor\\DataAccessLibrary\\DTO",
-                "DataServiceFolder": "C:\\Users\\MPhil\\source\\repos\\VoiceLauncherBlazor\\DataAccessLibrary\\Services",
-                "RepositoryFolder": "C:\\Users\\MPhil\\source\\repos\\VoiceLauncherBlazor\\DataAccessLibrary\\Repositories"
-            }
-        },
-        {
-            "DatabaseName": "BostonAcademic",
-            "Namespaces": {
-                "RazorNamespace": "BostonAcademic.Client",
-                "DtoNamespace": "BostonAcademic.Client",
-                "DataServiceNamespace": "BostonAcademic.Client",
-                "RepositoryNamespace": "BostonAcademic.Client"
-            },
-            "Folders": {
-                "RazorFolder": "C:\\Users\\MPhil\\source\\repos\\BostonAcademic.Solution\\BostonAcademic.Client\\Pages",
-                "DtoFolder": "C:\\Users\\MPhil\\source\\repos\\BostonAcademic.Solution\\BostonAcademic.Client\\DTOs",
-                "DataServiceFolder": "C:\\Users\\MPhil\\source\\repos\\BostonAcademic.Solution\\BostonAcademic.Client\\Services",
-                "RepositoryFolder": "C:\\Users\\MPhil\\source\\repos\\BostonAcademic.Solution\\BostonAcademic.Client\\Repositories"
-            }
-        },
-        {
-            "DatabaseName": "PacktexContext",
-            "Namespaces": {
-                "RazorNamespace": "PacktexBlazorServer",
-                "DtoNamespace": "DataClassLibrary",
-                "DataServiceNamespace": "PacktexBlazorServer",
-                "RepositoryNamespace": "DataClassLibrary"
-            },
-            "Folders": {
-                "RazorFolder": "C:\\Users\\MPhil\\source\\repos\\Packtex\\PacktexBlazorServer\\Pages",
-                "DtoFolder": "C:\\Users\\MPhil\\source\\repos\\Packtex\\DataClassLibrary\\DTO",
-                "DataServiceFolder": "C:\\Users\\MPhil\\source\\repos\\Packtex\\PacktexBlazorServer\\Services",
-                "RepositoryFolder": "C:\\Users\\MPhil\\source\\repos\\Packtex\\DataClassLibrary\\Repositories"
-            }
-        },
-        {
-            "DatabaseName": "ARM_CORE",
-            "Namespaces": {
-                "RazorNamespace": "ARM_BlazorServer",
-                "DtoNamespace": "ARM.Shared",
-                "DataServiceNamespace": "ARM_BlazorServer",
-                "RepositoryNamespace": "ARM.Data"
-            },
-            "Folders": {
-                "RazorFolder": "C:\\Users\\MPhil\\source\\repos\\ARM_MIG\\ARM_BlazorServer\\Pages",
-                "DtoFolder": "C:\\Users\\MPhil\\source\\repos\\ARM_MIG\\ARM.Shared\\DTOs",
-                "DataServiceFolder": "C:\\Users\\MPhil\\source\\repos\\ARM_MIG\\ARM_BlazorServer\\Services",
-                "RepositoryFolder": "C:\\Users\\MPhil\\source\\repos\\ARM_MIG\\ARM.Data\\Repositories"
-            }
-        },
-        {
-            "DatabaseName": "VoiceLauncherSample",
-            "Namespaces": {
-                "RazorNamespace": "SampleApplication",
-                "DtoNamespace": "SampleApplication",
-                "DataServiceNamespace": "SampleApplication",
-                "RepositoryNamespace": "SampleApplication"
-            },
-            "Folders": {
-                "RazorFolder": "C:\\Users\\MPhil\\source\\repos\\BlazorCRUD_UIGenerator\\SampleApplication\\Pages\\",
-                "DtoFolder": "C:\\Users\\MPhil\\source\\repos\\BlazorCRUD_UIGenerator\\SampleApplication\\DTO\\",
-                "DataServiceFolder": "C:\\Users\\MPhil\\source\\repos\\BlazorCRUD_UIGenerator\\SampleApplication\\Services\\",
-                "RepositoryFolder": "C:\\Users\\MPhil\\source\\repos\\BlazorCRUD_UIGenerator\\SampleApplication\\Repositories\\"
-            }
-        },
-        {
-            "DatabaseName": "MarvinMeyers",
-            "Namespaces": {
-                "RazorNamespace": "BlazorApp.MarvinMeyers.Components",
-                "DtoNamespace": "BlazorApp.MarvinMeyers",
-                "DataServiceNamespace": "BlazorApp.MarvinMeyers",
-                "RepositoryNamespace": "BlazorApp.MarvinMeyers"
-            },
-            "Folders": {
-                "RazorFolder": "C:\\Users\\MPhil\\source\\repos\\MarvinMeyers\\BlazorApp.MarvinMeyers\\BlazorApp.MarvinMeyers\\Components\\Pages",
-                "DtoFolder": "C:\\Users\\MPhil\\source\\repos\\MarvinMeyers\\BlazorApp.MarvinMeyers\\BlazorApp.MarvinMeyers\\DTO",
-                "DataServiceFolder": "C:\\Users\\MPhil\\source\\repos\\MarvinMeyers\\BlazorApp.MarvinMeyers\\BlazorApp.MarvinMeyers\\Services",
-                "RepositoryFolder": "C:\\Users\\MPhil\\source\\repos\\MarvinMeyers\\BlazorApp.MarvinMeyers\\BlazorApp.MarvinMeyers\\Repositories"
-            }
+          "Folders": {
+            "RazorFolder": "C:\\Users\\orlan\\source\\CrmBlazorCrud\\RazorClassLibrary\\Pages",
+            "DtoFolder": "C:\\Users\\orlan\\source\\CrmBlazorCrud\\DataAccessLibrary\\DTO",
+            "DataServiceFolder": "C:\\Users\\orlan\\source\\CrmBlazorCrud\\DataAccessLibrary\\Services",
+            "RepositoryFolder": "C:\\Users\\orlan\\source\\CrmBlazorCrud\\DataAccessLibrary\\Repositories"
+          },
+          "CleanArchitecture": {
+            "SolutionName": "Crm",
+            "RootFolder": "C:\\Users\\orlan\\source\\CrmCleanArch",
+            "DbContextName": "CrmDbContext",
+            "UiTemplateFolder": "C:\\Users\\orlan\\source\\BlazorBlueprint"
+          }
         }
     ]
 }

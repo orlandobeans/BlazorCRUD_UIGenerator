@@ -3,13 +3,19 @@
     public class ClientDatabaseColumn
     {
         public string? ColumnName { get; set; }
+        /// <summary>The column name exactly as it is in the database (ColumnName may be adjusted to avoid clashes).</summary>
+        public string? OriginalColumnName { get; set; }
         public string? PropertyName { get; set; }
         public string? DataType { get; set; }
         public int ColumnSize { get; set; }
+        public short? NumericPrecision { get; set; }
+        public short? NumericScale { get; set; }
         public bool Required { get; set; } = false;
         public bool IsAutoIncrement { get; set; } = false;
         public bool IsIdentity { get; set; } = false;
         public bool IsKey { get; set; } = false;
+        /// <summary>True for computed or other columns SQL Server will not let you write to.</summary>
+        public bool IsReadOnly { get; set; } = false;
         public bool Filter { get; set; } = false;
         public bool PrimaryKeyOverride { get; set; }
         public bool Sort { get; set; } = false;

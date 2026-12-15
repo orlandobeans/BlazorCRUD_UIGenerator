@@ -218,21 +218,101 @@
             </table>
         </div>
     }
-    <div class="col-3">
-        <input @onblur="@(() => SynchronizeUseOptions())" type="checkbox" @bind="@UseBlazored" accesskey="b" />
-        <label class="control-label m-1">-    Use Blazored Modal & Toast (Alt-B)</label>
+    <div class="col-12 mb-2">
+        <label class="control-label me-2">Generate:</label>
+        <div class="form-check form-check-inline">
+            <input class="form-check-input" type="radio" name="target" id="targetBlazor"
+                checked="@(!UseCleanArchitecture)" @onchange="@(() => UseCleanArchitecture = false)" />
+            <label class="form-check-label" for="targetBlazor">Blazor UI (repository, data service, pages)</label>
+        </div>
+        <div class="form-check form-check-inline">
+            <input class="form-check-input" type="radio" name="target" id="targetClean"
+                checked="@UseCleanArchitecture" @onchange="@(() => UseCleanArchitecture = true)" />
+            <label class="form-check-label" for="targetClean">Clean Architecture Web API (CQRS, MediatR, controllers)</label>
+        </div>
     </div>
-    <div class="col-3">
-        <input @onblur="@(() => SynchronizeUseOptions())" type="checkbox" @bind="@UseRadzen" accesskey="r" />
-        <label class="control-label m-1">-    Use Radzen Blazor (Alt-R)</label>
-    </div>
+    @if (UseCleanArchitecture)
+    {
+        <div class="col-3">
+            <label class="col-form-label col-form-label-sm">Solution Name (root namespace)</label>
+            <input class="form-control form-control-sm" type="text" @bind="CleanSolutionName" id="CleanSolutionName" />
+        </div>
+        <div class="col-6">
+            <label class="col-form-label col-form-label-sm">Solution Root Folder (created if missing)</label>
+            <input class="form-control form-control-sm" type="text" @bind="CleanRootFolder" id="CleanRootFolder" />
+        </div>
+        <div class="col-3">
+            <label class="col-form-label col-form-label-sm">DbContext Name</label>
+            <input class="form-control form-control-sm" type="text" @bind="CleanDbContextName" id="CleanDbContextName" />
+        </div>
+        <div class="col-12 mt-2">
+            <div class="form-check">
+                <input class="form-check-input" type="checkbox" id="CleanIncludeUi" @bind="CleanIncludeUi" />
+                <label class="form-check-label" for="CleanIncludeUi">Also generate Blazor UI (@(CleanSolutionName).WebUI: MudBlazor list page and add/edit dialog, served by the API)</label>
+            </div>
+        </div>
+        @if (CleanIncludeUi)
+        {
+            <div class="col-6">
+                <label class="col-form-label col-form-label-sm" for="CleanUiTemplateFolder">UI Template Folder (theme, styles, icons and sidebar are copied from its *.WebUI project)</label>
+                <input class="form-control form-control-sm" type="text" @bind="CleanUiTemplateFolder" id="CleanUiTemplateFolder" />
+            </div>
+        }
+    }
+    else
+    {
+        <div class="col-3">
+            <input @onblur="@(() => SynchronizeUseOptions())" type="checkbox" @bind="@UseBlazored" accesskey="b" />
+            <label class="control-label m-1">-    Use Blazored Modal & Toast (Alt-B)</label>
+        </div>
+        <div class="col-3">
+            <input @onblur="@(() => SynchronizeUseOptions())" type="checkbox" @bind="@UseRadzen" accesskey="r" />
+            <label class="control-label m-1">-    Use Radzen Blazor (Alt-R)</label>
+        </div>
+    }
     @if (ModelName != null)
     {
-        <div class="col-6">
+        <div class="col-6 mt-2">
             <div class="btn-group">
                 <button accesskey="g" class="btn btn-success" type="button" @onclick="@( ( ) => ShowConfirmDialog( ))">
-                    -    <u>G</u>enerate C# Classes
+                    -    <u>G</u>enerate @(UseCleanArchitecture ? "Web API Feature" : "C# Classes")
                 </button>
+            </div>
+        </div>
+    }
+    @if (cleanResult != null)
+    {
+        <div class="col-12 mt-3">
+            <p class="text-success">Generated the @ModelName feature in <code>@CleanRootFolder</code>.</p>
+            <p>Nothing needs registering: MediatR handlers, validators, EF configurations and controllers are found by assembly scanning.
+                Build and run it with:</p>
+            <pre class="p-2 border">dotnet run --project "@System.IO.Path.Combine(CleanRootFolder ?? "", "src", CleanSolutionName + ".WebApi")"</pre>
+            <p>Then open <code>http://localhost:5080/scalar</code> and try <code>GET /api/@(PluralName?.ToLowerInvariant())</code>.</p>
+            @if (CleanIncludeUi)
+            {
+                <p>The API also serves the Blazor UI: open <code>http://localhost:5080/@(PluralName?.ToLowerInvariant())</code>.</p>
+            }
+            @foreach (var warning in cleanResult.Warnings)
+            {
+                <p class="text-warning">@warning</p>
+            }
+            @if (cleanResult.UserSecretsPath != null)
+            {
+                <p>The connection string was stored in user secrets for the WebApi project (<code>@cleanResult.UserSecretsPath</code>), not in the generated source.</p>
+            }
+            <div class="row">
+                <div class="col-4">
+                    <label class="form-label">Created (@cleanResult.Created.Count)</label>
+                    <textarea readonly rows="10" class="form-control text-success" style="font-size:smaller">@string.Join(Environment.NewLine, cleanResult.Created)</textarea>
+                </div>
+                <div class="col-4">
+                    <label class="form-label">Overwritten (@cleanResult.Overwritten.Count)</label>
+                    <textarea readonly rows="10" class="form-control text-warning" style="font-size:smaller">@string.Join(Environment.NewLine, cleanResult.Overwritten)</textarea>
+                </div>
+                <div class="col-4">
+                    <label class="form-label">Kept as is (@cleanResult.KeptExisting.Count)</label>
+                    <textarea readonly rows="10" class="form-control" style="font-size:smaller">@string.Join(Environment.NewLine, cleanResult.KeptExisting)</textarea>
+                </div>
             </div>
         </div>
     }
@@ -299,7 +379,22 @@
     <dialog open="true" style="position:absolute;left: 0px;top: 200px;z-index: 900;min-width:500px;min-height:230px"
         class="border border-danger border-4 ">
         <h1 class="text-center">Confirm File Overwrite</h1>
-        <h2 class="text-center">Danger if the files already exist they will be overwritten!</h2>
+        @if (UseCleanArchitecture)
+        {
+            @if (filesToOverwrite.Count == 0)
+            {
+                <h2 class="text-center">No existing files for @ModelName will be overwritten.</h2>
+            }
+            else
+            {
+                <h2 class="text-center">These @filesToOverwrite.Count existing files will be overwritten:</h2>
+                <pre class="mx-3" style="font-size:small">@string.Join(Environment.NewLine, filesToOverwrite)</pre>
+            }
+        }
+        else
+        {
+            <h2 class="text-center">Danger if the files already exist they will be overwritten!</h2>
+        }
         <h3 class="text-center">Do you wish to proceed
             <svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" fill="orange" class="bi bi-question-octagon"
                 viewBox="0 0 16 16">

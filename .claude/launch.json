@@ -1,0 +1,17 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "DynamicCRUD",
+      "runtimeExecutable": "cmd",
+      "runtimeArgs": ["/c", "cd DynamicCRUD && dotnet run --urls http://localhost:5026"],
+      "port": 5026
+    },
+    {
+      "name": "CrmCleanArchApi",
+      "runtimeExecutable": "cmd",
+      "runtimeArgs": ["/c", "cd /d C:\\Users\\orlan\\source\\CrmCleanArch && dotnet run --project src/Crm.WebApi"],
+      "port": 5080
+    }
+  ]
+}

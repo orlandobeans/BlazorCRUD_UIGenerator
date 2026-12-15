@@ -76,6 +76,36 @@ Please see the sample application project which contains these dependencies, for
 
 12. You can now switch to your project and attempt to compile. Good luck and happy coding!
 
+## Clean Architecture Web API (CQRS + MediatR)
+
+Pick **Clean Architecture Web API** under *Generate* on the generator page to produce a .NET 10 solution instead of Blazor pages:
+
+* `<Name>.Domain` – entities
+* `<Name>.Application` – MediatR 12.5 commands and queries, FluentValidation validators, DTOs and generated mapping code (no AutoMapper)
+* `<Name>.Infrastructure` – EF Core DbContext and one `IEntityTypeConfiguration` per table
+* `<Name>.WebApi` – one controller per table, problem-details error handling, OpenAPI with Scalar
+* `<Name>.WebUI` (optional, on by default) – Blazor WebAssembly UI built with MudBlazor and modelled on a UI template project (see below). Each table gets a list page (`Pages/<Plural>/Index.razor`: search, sortable columns, server-side paging, delete confirmation) and an add/edit dialog (`<Entity>Dialog.razor`) that shows the API's validation errors next to the fields. It calls the Web API over HTTP only, through a typed client per table. The WebApi project serves the UI, so `dotnet run --project src/<Name>.WebApi` runs both (http://localhost:5080).
+
+The first table you generate creates the solution; every later table only adds its own files (entity, configuration, DTO, mappings, list and get-by-id queries, create/update/delete commands, controller). Handlers, validators, configurations and controllers are found by assembly scanning, so nothing needs registering. Solution-level files are never overwritten; a table's own files are overwritten when you regenerate that table, and the confirm dialog lists them first. The connection string is stored in user secrets for the WebApi project, not in the generated source.
+
+Add a `CleanArchitecture` section to the project's entry in `projectMappings.json`:
+
+```json
+"CleanArchitecture": {
+    "SolutionName": "Crm",
+    "RootFolder": "C:\\source\\CrmCleanArch",
+    "DbContextName": "CrmDbContext",
+    "IncludeBlazorUi": true,
+    "UiTemplateFolder": "C:\\source\\BlazorBlueprint"
+}
+```
+
+`UiTemplateFolder` is the UI template: a solution folder with a `src\*.WebUI` project (such as BlazorBlueprint), or that project's folder itself. The generator copies its theme (`Shared/CustomTheme.cs`), stylesheets (Tailwind, Metronic, app and site CSS), KeenIcons, logo and favicon, and its `SidebarLink` / `SidebarGroup` components, renaming their namespace. It generates the rest to match the template's conventions: the Metronic sidebar and header layout, and MudBlazor list pages with add/edit dialogs. The template's authentication, tenancy and other app features are not copied. Copied files are written once, like the other solution files, so later changes to the template are not picked up by an existing solution.
+
+The UI's sidebar finds list pages by their `[EntityPage]` attribute and its API clients are registered by scanning, so new tables need no edits there either. Turning the UI on for an existing API solution adds the `.WebUI` project to the `.slnx` and makes the WebApi project serve it (a project reference, `UseBlazorFrameworkFiles`, `UseStaticFiles` and an `index.html` fallback).
+
+The templates are plain C# in `DynamicCRUD/CleanArchitecture` (`SolutionTemplates.cs`, `FeatureTemplates.cs`, and `UiSolutionTemplates.cs` / `UiFeatureTemplates.cs` for the UI), so they can be changed without Visual Studio's T4 tooling.
+
 ## Files Created
 
 * Model DTO

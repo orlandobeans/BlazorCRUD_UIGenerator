@@ -48,6 +48,10 @@ namespace DynamicCRUD.Services
                 {
                     ClientDatabaseColumn column = new ClientDatabaseColumn();
                     column.ColumnName = row.Field<string>("ColumnName");
+                    column.OriginalColumnName = column.ColumnName;
+                    column.NumericPrecision = row["NumericPrecision"] is DBNull ? null : Convert.ToInt16(row["NumericPrecision"]);
+                    column.NumericScale = row["NumericScale"] is DBNull ? null : Convert.ToInt16(row["NumericScale"]);
+                    column.IsReadOnly = row["IsReadOnly"] is bool readOnly && readOnly;
                     if (column.ColumnName == modelName)
                     {
                         column.ColumnName = column.ColumnName + "Name";

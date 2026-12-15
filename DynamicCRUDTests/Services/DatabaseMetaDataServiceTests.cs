@@ -44,7 +44,7 @@ namespace DynamicCRUDTests.Services
         public void GetColumnNamesTest()
         {
             if (_builder == null) { Assert.True(false); return; }
-                var result = _databaseMetaDataService.GetColumnNames(connectionString, "[User]", "dbo");
+                var result = _databaseMetaDataService.GetColumnNames(connectionString, "[User]", "dbo", "User");
                 Assert.NotNull(result);
                 Assert.Contains(result, c => c.IsKey == true);
         }

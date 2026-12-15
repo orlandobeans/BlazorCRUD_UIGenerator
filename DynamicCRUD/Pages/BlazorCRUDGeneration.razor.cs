@@ -1,4 +1,5 @@
 using Blazored.Toast.Services;
+using DynamicCRUD.CleanArchitecture;
 using DynamicCRUD.Services;
 using DynamicCRUD.T4Templates;
 using Humanizer;
@@ -47,10 +48,20 @@ public partial class BlazorCRUDGeneration : ComponentBase
     public string? LocationRepository { get; set; } = "";
     public string? LocationDataService { get; set; } = "";
     public List<string> Projects { get; set; } = new List<string>();
-    public string SelectedProject { get; set; } = "MarvinMeyers";
+    public string SelectedProject { get; set; } = "";
+    // Clean Architecture Web API target
+    private bool UseCleanArchitecture { get; set; }
+    public string? CleanSolutionName { get; set; }
+    public string? CleanRootFolder { get; set; }
+    public string? CleanDbContextName { get; set; } = "ApplicationDbContext";
+    private bool CleanIncludeUi { get; set; } = true;
+    public string? CleanUiTemplateFolder { get; set; }
+    private IReadOnlyList<string> filesToOverwrite = Array.Empty<string>();
+    private GenerationResult? cleanResult;
     protected override async Task OnInitializedAsync()
     {
         Projects = GetProjects();
+        SelectedProject = Projects.FirstOrDefault() ?? "";
         SetupDatabaseProperties(SelectedProject);
         UseBlazored = false;
         await base.OnInitializedAsync();
@@ -79,6 +90,7 @@ public partial class BlazorCRUDGeneration : ComponentBase
         }
         else
         {
+            Message = null;
             databaseTables = DatabaseMetaDataService.GetDatabaseList(ConnectionString).Where(w => w.Tablename != null && w.Tablename.ToLower().Contains(SearchString.ToLower()));
         }
     }
@@ -167,6 +179,13 @@ public partial class BlazorCRUDGeneration : ComponentBase
         LocationDTO = project.Folders?.DtoFolder;
         LocationDataService = project.Folders?.DataServiceFolder;
         LocationRepository = project.Folders?.RepositoryFolder;
+
+        var cleanArchitecture = project.CleanArchitecture;
+        CleanSolutionName = cleanArchitecture?.SolutionName ?? StringHelperService.RemoveUnsupportedCharacters(project.DatabaseName ?? "");
+        CleanRootFolder = cleanArchitecture?.RootFolder ?? "";
+        CleanDbContextName = cleanArchitecture?.DbContextName ?? "ApplicationDbContext";
+        CleanIncludeUi = cleanArchitecture?.IncludeBlazorUi ?? true;
+        CleanUiTemplateFolder = cleanArchitecture?.UiTemplateFolder ?? "";
 
         return true;
     }
@@ -499,16 +518,84 @@ public partial class BlazorCRUDGeneration : ComponentBase
     }
     private void ShowConfirmDialog()
     {
+        filesToOverwrite = Array.Empty<string>();
+        if (UseCleanArchitecture)
+        {
+            var entity = BuildEntityDefinition();
+            if (entity is null)
+            {
+                return;
+            }
+            filesToOverwrite = CleanArchitectureGenerator.ExistingFeatureFiles(CleanSolutionName!, CleanRootFolder!, entity, CleanIncludeUi);
+        }
         showConfirmDialog = true;
-
     }
     private void OnConfirmDialogResponse(bool confirmed)
     {
         if (confirmed)
         {
-            GenerateClasses();
+            if (UseCleanArchitecture)
+            {
+                GenerateCleanArchitecture();
+            }
+            else
+            {
+                GenerateClasses();
+            }
         }
         showConfirmDialog = false;
+    }
+
+    /// <summary>Checks the page inputs and builds the table definition; sets Message and returns null when something is wrong.</summary>
+    private EntityDefinition? BuildEntityDefinition()
+    {
+        Message = null;
+        cleanResult = null;
+        ShowInstructions = false;
+        if (string.IsNullOrWhiteSpace(Tablename) || string.IsNullOrWhiteSpace(ModelName) || string.IsNullOrWhiteSpace(PluralName))
+        {
+            Message = "Please select a table, populate the columns and fill in the model and plural names.";
+            return null;
+        }
+        if (ModelName == PluralName)
+        {
+            Message = "The model name and plural name must differ (the plural names the feature folder and controller).";
+            return null;
+        }
+        var settingsError = CleanArchitectureGenerator.Validate(CleanSolutionName, CleanRootFolder, CleanDbContextName);
+        if (settingsError is not null)
+        {
+            Message = settingsError;
+            return null;
+        }
+        if (CleanIncludeUi && UiTemplate.Load(CleanUiTemplateFolder, out var templateError) is null)
+        {
+            Message = templateError;
+            return null;
+        }
+        var entity = EntityDefinition.FromColumns(Columns, ModelName.Trim(), PluralName.Trim(), Tablename, SchemaName, out var error);
+        if (entity is null)
+        {
+            Message = error;
+        }
+        return entity;
+    }
+
+    private void GenerateCleanArchitecture()
+    {
+        var entity = BuildEntityDefinition();
+        if (entity is null)
+        {
+            return;
+        }
+        try
+        {
+            cleanResult = CleanArchitectureGenerator.Generate(CleanSolutionName!, CleanRootFolder!, CleanDbContextName!, entity, ConnectionString, CleanIncludeUi, CleanUiTemplateFolder);
+        }
+        catch (Exception exception)
+        {
+            Message = $"Generation failed: {exception.Message}";
+        }
     }
     private void ReverseEngineerTable()
     {

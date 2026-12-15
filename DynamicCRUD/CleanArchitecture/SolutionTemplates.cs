@@ -1,0 +1,546 @@
+namespace DynamicCRUD.CleanArchitecture;
+
+/// <summary>
+/// Files that make up the empty Clean Architecture solution. They are written once and never overwritten,
+/// so you can change them freely after the first generation.
+/// </summary>
+public static class SolutionTemplates
+{
+    public const string TargetFramework = "net10.0";
+    public const string EfCoreVersion = "10.0.16";
+    public const string AspNetCoreVersion = "10.0.16";
+    // MediatR 12.5.0 is the last Apache-2.0 release; 13+ needs a commercial license key.
+    public const string MediatRVersion = "12.5.0";
+    public const string FluentValidationVersion = "12.2.0";
+    public const string ScalarVersion = "3.5.0";
+
+    /// <summary>Returns (relative path, content) for every solution-level file.</summary>
+    public static IEnumerable<(string Path, string Content)> All(string n, string dbContext, string userSecretsId, bool includeUi = false)
+    {
+        yield return ($"{n}.slnx", Solution(n, includeUi));
+        yield return ("Directory.Build.props", DirectoryBuildProps());
+        yield return (".gitignore", GitIgnore());
+        yield return ("README.md", Readme(n, includeUi));
+
+        yield return ($"src/{n}.Domain/{n}.Domain.csproj", DomainProject());
+
+        yield return ($"src/{n}.Application/{n}.Application.csproj", ApplicationProject(n));
+        yield return ($"src/{n}.Application/DependencyInjection.cs", ApplicationDependencyInjection(n));
+        yield return ($"src/{n}.Application/Common/Interfaces/IApplicationDbContext.cs", ApplicationDbContextInterface(n));
+        yield return ($"src/{n}.Application/Common/Behaviors/ValidationBehavior.cs", ValidationBehavior(n));
+        yield return ($"src/{n}.Application/Common/Exceptions/NotFoundException.cs", NotFoundException(n));
+        yield return ($"src/{n}.Application/Common/Models/PagedResult.cs", PagedResult(n));
+        yield return ($"src/{n}.Application/Common/Models/PagedQuery.cs", PagedQuery(n));
+
+        yield return ($"src/{n}.Infrastructure/{n}.Infrastructure.csproj", InfrastructureProject(n));
+        yield return ($"src/{n}.Infrastructure/DependencyInjection.cs", InfrastructureDependencyInjection(n, dbContext));
+        yield return ($"src/{n}.Infrastructure/Persistence/{dbContext}.cs", DbContext(n, dbContext));
+
+        yield return ($"src/{n}.WebApi/{n}.WebApi.csproj", WebApiProject(n, userSecretsId));
+        yield return ($"src/{n}.WebApi/Program.cs", Program(n));
+        yield return ($"src/{n}.WebApi/Infrastructure/GlobalExceptionHandler.cs", GlobalExceptionHandler(n));
+        yield return ($"src/{n}.WebApi/appsettings.json", AppSettings());
+        yield return ($"src/{n}.WebApi/appsettings.Development.json", AppSettingsDevelopment());
+        yield return ($"src/{n}.WebApi/Properties/launchSettings.json", LaunchSettings());
+    }
+
+    static string Solution(string n, bool includeUi) => $"""
+        <Solution>
+          <Folder Name="/src/">
+            <Project Path="src/{n}.Domain/{n}.Domain.csproj" />
+            <Project Path="src/{n}.Application/{n}.Application.csproj" />
+            <Project Path="src/{n}.Infrastructure/{n}.Infrastructure.csproj" />
+            <Project Path="src/{n}.WebApi/{n}.WebApi.csproj" />{(includeUi ? $"\n    {SolutionProjectLine(UiSolutionTemplates.ProjectPath(n))}" : "")}
+          </Folder>
+        </Solution>
+
+        """;
+
+    public static string SolutionProjectLine(string projectPath) => $"<Project Path=\"{projectPath}\" />";
+
+    static string DirectoryBuildProps() => $"""
+        <Project>
+          <PropertyGroup>
+            <TargetFramework>{TargetFramework}</TargetFramework>
+            <Nullable>enable</Nullable>
+            <ImplicitUsings>enable</ImplicitUsings>
+          </PropertyGroup>
+        </Project>
+
+        """;
+
+    static string GitIgnore() => """
+        bin/
+        obj/
+        .vs/
+        *.user
+
+        """;
+
+    static string Readme(string n, bool includeUi) => Readme(n) + (includeUi ? ReadmeUi(n) : "");
+
+    public static string ReadmeUi(string n) => $$"""
+
+        ## Blazor UI (`{{n}}.WebUI`)
+
+        A Blazor WebAssembly app built with MudBlazor, using the sidebar, header, theme and styles of the UI template it was
+        generated from. Each table gets a list page (`Pages/<Plural>/Index.razor`: search, sortable columns, paging, delete)
+        and an add/edit dialog (`<Entity>Dialog.razor`). It calls the Web API over HTTP only, through one typed client per table.
+
+        The WebApi project serves the UI, so one command runs both:
+
+        ```bash
+        dotnet run --project src/{{n}}.WebApi
+        ```
+
+        Then open http://localhost:5080. New tables appear in the sidebar automatically: list pages carry an `[EntityPage]`
+        attribute and API clients are registered by scanning.
+
+        """;
+
+    /// <summary>Items added to the WebApi project so it serves the WebUI project.</summary>
+    public static string WebApiUiHostingItems(string n) => $"""
+          <ItemGroup>
+            <!-- Serves the Blazor WebAssembly UI ({n}.WebUI) from this API, so both share one origin. -->
+            <PackageReference Include="Microsoft.AspNetCore.Components.WebAssembly.Server" Version="{AspNetCoreVersion}" />
+            <ProjectReference Include="..\{n}.WebUI\{n}.WebUI.csproj" />
+          </ItemGroup>
+
+
+        """;
+
+    /// <summary>Replaces "app.MapControllers();" in the WebApi Program.cs so the API also serves the WebUI project.</summary>
+    public static string WebApiUiHostingPipeline() => """
+        // Serve the Blazor WebAssembly UI (the WebUI project) from this API.
+        app.UseBlazorFrameworkFiles();
+        app.UseStaticFiles();
+
+        app.MapControllers();
+
+        // Unknown API routes stay 404s; every other path loads the UI, which does its own routing.
+        app.MapFallback("/api/{**path}", () => Results.NotFound());
+        app.MapFallbackToFile("index.html");
+        """;
+
+    static string Readme(string n) => $$"""
+        # {{n}}
+
+        Clean Architecture Web API generated by the Blazor CRUD UI Generator (DynamicCRUD).
+
+        | Project | Contains | Depends on |
+        |---|---|---|
+        | `{{n}}.Domain` | Entities | nothing |
+        | `{{n}}.Application` | CQRS commands and queries (MediatR), validators (FluentValidation), DTOs and mappings | Domain |
+        | `{{n}}.Infrastructure` | EF Core DbContext and entity configurations | Application |
+        | `{{n}}.WebApi` | Controllers, exception handling, OpenAPI | Application, Infrastructure |
+
+        Each table lives in `src/{{n}}.Application/Features/<Plural>/`. Handlers, validators, EF configurations and
+        controllers are found by assembly scanning, so adding a table never edits a shared file.
+
+        ## Run
+
+        The connection string is read from `ConnectionStrings:DefaultConnection`. The generator stores it in
+        user secrets for the WebApi project, so it is not in source control. To change it:
+
+        ```bash
+        dotnet user-secrets set "ConnectionStrings:DefaultConnection" "<connection string>" --project src/{{n}}.WebApi
+        ```
+
+        ```bash
+        dotnet run --project src/{{n}}.WebApi
+        ```
+
+        Then open http://localhost:5080/scalar for the API reference (Development only).
+
+        ## Endpoints per table
+
+        | Method | Route | Does |
+        |---|---|---|
+        | GET | `/api/<plural>?pageNumber=1&pageSize=20&search=&sortBy=&descending=false` | Paged, searchable, sortable list |
+        | GET | `/api/<plural>/{id}` | One item, 404 if missing |
+        | POST | `/api/<plural>` | Create, 201 with the new id |
+        | PUT | `/api/<plural>/{id}` | Update, 204 |
+        | DELETE | `/api/<plural>/{id}` | Delete, 204 |
+
+        Validation failures return 400 with a `ValidationProblemDetails` body.
+
+        ## Notes
+
+        - MediatR is pinned to 12.5.0, the last Apache-2.0 release. Versions 13 and later need a commercial license key.
+        - The schema is owned by the existing database; no EF migrations are generated.
+
+        """;
+
+    static string DomainProject() => """
+        <Project Sdk="Microsoft.NET.Sdk">
+        </Project>
+
+        """;
+
+    static string ApplicationProject(string n) => $"""
+        <Project Sdk="Microsoft.NET.Sdk">
+
+          <ItemGroup>
+            <PackageReference Include="FluentValidation.DependencyInjectionExtensions" Version="{FluentValidationVersion}" />
+            <PackageReference Include="MediatR" Version="{MediatRVersion}" />
+            <PackageReference Include="Microsoft.EntityFrameworkCore" Version="{EfCoreVersion}" />
+          </ItemGroup>
+
+          <ItemGroup>
+            <ProjectReference Include="..\{n}.Domain\{n}.Domain.csproj" />
+          </ItemGroup>
+
+        </Project>
+
+        """;
+
+    static string ApplicationDependencyInjection(string n) => $$"""
+        using System.Reflection;
+        using FluentValidation;
+        using {{n}}.Application.Common.Behaviors;
+        using Microsoft.Extensions.DependencyInjection;
+
+        namespace {{n}}.Application;
+
+        public static class DependencyInjection
+        {
+            public static IServiceCollection AddApplication(this IServiceCollection services)
+            {
+                var assembly = Assembly.GetExecutingAssembly();
+                services.AddMediatR(cfg =>
+                {
+                    cfg.RegisterServicesFromAssembly(assembly);
+                    cfg.AddOpenBehavior(typeof(ValidationBehavior<,>));
+                });
+                services.AddValidatorsFromAssembly(assembly);
+                return services;
+            }
+        }
+
+        """;
+
+    static string ApplicationDbContextInterface(string n) => $$"""
+        using Microsoft.EntityFrameworkCore;
+
+        namespace {{n}}.Application.Common.Interfaces;
+
+        /// <summary>
+        /// The Application layer's view of the database. Implemented by the DbContext in Infrastructure.
+        /// Set&lt;T&gt;() means a new entity needs no change here.
+        /// </summary>
+        public interface IApplicationDbContext
+        {
+            DbSet<TEntity> Set<TEntity>() where TEntity : class;
+
+            Task<int> SaveChangesAsync(CancellationToken cancellationToken = default);
+        }
+
+        """;
+
+    static string ValidationBehavior(string n) => $$"""
+        using FluentValidation;
+        using MediatR;
+
+        namespace {{n}}.Application.Common.Behaviors;
+
+        /// <summary>Runs every FluentValidation validator for a request before its handler.</summary>
+        public sealed class ValidationBehavior<TRequest, TResponse>(IEnumerable<IValidator<TRequest>> validators)
+            : IPipelineBehavior<TRequest, TResponse>
+            where TRequest : notnull
+        {
+            public async Task<TResponse> Handle(TRequest request, RequestHandlerDelegate<TResponse> next, CancellationToken cancellationToken)
+            {
+                if (!validators.Any())
+                {
+                    return await next();
+                }
+
+                var context = new ValidationContext<TRequest>(request);
+                var results = await Task.WhenAll(validators.Select(v => v.ValidateAsync(context, cancellationToken)));
+                var failures = results.SelectMany(r => r.Errors).Where(f => f is not null).ToList();
+
+                if (failures.Count != 0)
+                {
+                    throw new ValidationException(failures);
+                }
+
+                return await next();
+            }
+        }
+
+        """;
+
+    static string NotFoundException(string n) => $$"""
+        namespace {{n}}.Application.Common.Exceptions;
+
+        public sealed class NotFoundException(string entityName, object key)
+            : Exception($"{entityName} with key '{key}' was not found.");
+
+        """;
+
+    static string PagedResult(string n) => $$"""
+        using Microsoft.EntityFrameworkCore;
+
+        namespace {{n}}.Application.Common.Models;
+
+        public sealed record PagedResult<T>(IReadOnlyList<T> Items, int PageNumber, int PageSize, int TotalCount)
+        {
+            public int TotalPages => PageSize == 0 ? 0 : (int)Math.Ceiling(TotalCount / (double)PageSize);
+            public bool HasPreviousPage => PageNumber > 1;
+            public bool HasNextPage => PageNumber < TotalPages;
+        }
+
+        public static class PagedResultExtensions
+        {
+            public static async Task<PagedResult<T>> ToPagedResultAsync<T>(
+                this IQueryable<T> query, int pageNumber, int pageSize, CancellationToken cancellationToken)
+            {
+                var totalCount = await query.CountAsync(cancellationToken);
+                var items = await query
+                    .Skip((pageNumber - 1) * pageSize)
+                    .Take(pageSize)
+                    .ToListAsync(cancellationToken);
+                return new PagedResult<T>(items, pageNumber, pageSize, totalCount);
+            }
+        }
+
+        """;
+
+    static string PagedQuery(string n) => $$"""
+        using FluentValidation;
+
+        namespace {{n}}.Application.Common.Models;
+
+        /// <summary>Paging, search and sort options shared by every list query.</summary>
+        public abstract record PagedQuery
+        {
+            public const int MaxPageSize = 100;
+
+            public int PageNumber { get; set; } = 1;
+            public int PageSize { get; set; } = 20;
+            /// <summary>Text matched against the table's searchable columns.</summary>
+            public string? Search { get; set; }
+            /// <summary>Name of a sortable property. Defaults to the primary key.</summary>
+            public string? SortBy { get; set; }
+            public bool Descending { get; set; }
+        }
+
+        public abstract class PagedQueryValidator<TQuery> : AbstractValidator<TQuery> where TQuery : PagedQuery
+        {
+            protected PagedQueryValidator(IReadOnlyCollection<string> sortableProperties)
+            {
+                RuleFor(q => q.PageNumber).GreaterThanOrEqualTo(1);
+                RuleFor(q => q.PageSize).InclusiveBetween(1, PagedQuery.MaxPageSize);
+                RuleFor(q => q.SortBy)
+                    .Must(s => s is null || sortableProperties.Contains(s, StringComparer.OrdinalIgnoreCase))
+                    .WithMessage($"SortBy must be one of: {string.Join(", ", sortableProperties)}.");
+            }
+        }
+
+        """;
+
+    static string InfrastructureProject(string n) => $"""
+        <Project Sdk="Microsoft.NET.Sdk">
+
+          <ItemGroup>
+            <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" Version="{EfCoreVersion}" />
+          </ItemGroup>
+
+          <ItemGroup>
+            <ProjectReference Include="..\{n}.Application\{n}.Application.csproj" />
+          </ItemGroup>
+
+        </Project>
+
+        """;
+
+    static string InfrastructureDependencyInjection(string n, string dbContext) => $$"""
+        using {{n}}.Application.Common.Interfaces;
+        using {{n}}.Infrastructure.Persistence;
+        using Microsoft.EntityFrameworkCore;
+        using Microsoft.Extensions.Configuration;
+        using Microsoft.Extensions.DependencyInjection;
+
+        namespace {{n}}.Infrastructure;
+
+        public static class DependencyInjection
+        {
+            public static IServiceCollection AddInfrastructure(this IServiceCollection services, IConfiguration configuration)
+            {
+                var connectionString = configuration.GetConnectionString("DefaultConnection")
+                    ?? throw new InvalidOperationException(
+                        "Connection string 'DefaultConnection' is missing. Set it with dotnet user-secrets (see README.md).");
+
+                services.AddDbContext<{{dbContext}}>(options => options.UseSqlServer(connectionString));
+                services.AddScoped<IApplicationDbContext>(sp => sp.GetRequiredService<{{dbContext}}>());
+                return services;
+            }
+        }
+
+        """;
+
+    static string DbContext(string n, string dbContext) => $$"""
+        using {{n}}.Application.Common.Interfaces;
+        using Microsoft.EntityFrameworkCore;
+
+        namespace {{n}}.Infrastructure.Persistence;
+
+        public class {{dbContext}}(DbContextOptions<{{dbContext}}> options) : DbContext(options), IApplicationDbContext
+        {
+            protected override void OnModelCreating(ModelBuilder modelBuilder)
+            {
+                // Picks up every IEntityTypeConfiguration in Persistence/Configurations.
+                modelBuilder.ApplyConfigurationsFromAssembly(typeof({{dbContext}}).Assembly);
+                base.OnModelCreating(modelBuilder);
+            }
+        }
+
+        """;
+
+    static string WebApiProject(string n, string userSecretsId) => $"""
+        <Project Sdk="Microsoft.NET.Sdk.Web">
+
+          <PropertyGroup>
+            <UserSecretsId>{userSecretsId}</UserSecretsId>
+          </PropertyGroup>
+
+          <ItemGroup>
+            <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="{AspNetCoreVersion}" />
+            <PackageReference Include="Scalar.AspNetCore" Version="{ScalarVersion}" />
+          </ItemGroup>
+
+          <ItemGroup>
+            <ProjectReference Include="..\{n}.Application\{n}.Application.csproj" />
+            <ProjectReference Include="..\{n}.Infrastructure\{n}.Infrastructure.csproj" />
+          </ItemGroup>
+
+        </Project>
+
+        """;
+
+    static string Program(string n) => $$"""
+        using {{n}}.Application;
+        using {{n}}.Infrastructure;
+        using {{n}}.WebApi.Infrastructure;
+        using Scalar.AspNetCore;
+
+        var builder = WebApplication.CreateBuilder(args);
+
+        builder.Services.AddApplication();
+        builder.Services.AddInfrastructure(builder.Configuration);
+
+        builder.Services.AddControllers();
+        builder.Services.AddProblemDetails();
+        builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
+        builder.Services.AddOpenApi();
+
+        var app = builder.Build();
+
+        app.UseExceptionHandler();
+
+        if (app.Environment.IsDevelopment())
+        {
+            app.MapOpenApi();
+            app.MapScalarApiReference();
+        }
+
+        app.MapControllers();
+
+        app.Run();
+
+        """;
+
+    static string GlobalExceptionHandler(string n) => $$"""
+        using FluentValidation;
+        using {{n}}.Application.Common.Exceptions;
+        using Microsoft.AspNetCore.Diagnostics;
+        using Microsoft.AspNetCore.Mvc;
+
+        namespace {{n}}.WebApi.Infrastructure;
+
+        /// <summary>Turns validation and not-found exceptions into 400 and 404 problem details.</summary>
+        internal sealed class GlobalExceptionHandler(IProblemDetailsService problemDetailsService) : IExceptionHandler
+        {
+            public async ValueTask<bool> TryHandleAsync(HttpContext httpContext, Exception exception, CancellationToken cancellationToken)
+            {
+                ProblemDetails? problem = exception switch
+                {
+                    ValidationException validation => new ValidationProblemDetails(
+                        validation.Errors
+                            .GroupBy(e => e.PropertyName)
+                            .ToDictionary(g => g.Key, g => g.Select(e => e.ErrorMessage).ToArray()))
+                    {
+                        Status = StatusCodes.Status400BadRequest,
+                        Title = "One or more validation errors occurred.",
+                    },
+                    NotFoundException notFound => new ProblemDetails
+                    {
+                        Status = StatusCodes.Status404NotFound,
+                        Title = "Not found",
+                        Detail = notFound.Message,
+                    },
+                    _ => null,
+                };
+
+                if (problem is null)
+                {
+                    return false; // let the default handler return a 500
+                }
+
+                httpContext.Response.StatusCode = problem.Status!.Value;
+                return await problemDetailsService.TryWriteAsync(new ProblemDetailsContext
+                {
+                    HttpContext = httpContext,
+                    ProblemDetails = problem,
+                    Exception = exception,
+                });
+            }
+        }
+
+        """;
+
+    static string AppSettings() => """
+        {
+          "Logging": {
+            "LogLevel": {
+              "Default": "Information",
+              "Microsoft.AspNetCore": "Warning"
+            }
+          },
+          "AllowedHosts": "*"
+        }
+
+        """;
+
+    static string AppSettingsDevelopment() => """
+        {
+          "Logging": {
+            "LogLevel": {
+              "Default": "Information",
+              "Microsoft.AspNetCore": "Warning",
+              "Microsoft.EntityFrameworkCore.Database.Command": "Information"
+            }
+          }
+        }
+
+        """;
+
+    static string LaunchSettings() => """
+        {
+          "$schema": "https://json.schemastore.org/launchsettings.json",
+          "profiles": {
+            "http": {
+              "commandName": "Project",
+              "dotnetRunMessages": true,
+              "launchBrowser": true,
+              "launchUrl": "scalar",
+              "applicationUrl": "http://localhost:5080",
+              "environmentVariables": {
+                "ASPNETCORE_ENVIRONMENT": "Development"
+              }
+            }
+          }
+        }
+
+        """;
+}
