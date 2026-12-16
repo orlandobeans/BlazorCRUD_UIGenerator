@@ -794,6 +794,17 @@ public static partial class CleanArchitectureGenerator
             File.WriteAllText(file, text.Replace(old, newText.ReplaceLineEndings("\n"), StringComparison.Ordinal).ReplaceLineEndings());
             changed.Add(path);
         }
+
+        // The first FileField.razor kept its C# in an @code block, which Visual Studio's Razor editor misread; that
+        // C# now lives in FileField.razor.cs, so the old markup would define everything twice.
+        var fileFieldPath = $"{web}/Shared/Components/FileField.razor";
+        var fileField = Path.Combine(rootFolder, fileFieldPath);
+        if (File.Exists(fileField) && File.Exists(fileField + ".cs")
+            && File.ReadAllText(fileField).Contains("@code", StringComparison.Ordinal))
+        {
+            File.WriteAllText(fileField, UiSolutionTemplates.FileField().ReplaceLineEndings());
+            changed.Add(fileFieldPath);
+        }
         return changed;
     }
 

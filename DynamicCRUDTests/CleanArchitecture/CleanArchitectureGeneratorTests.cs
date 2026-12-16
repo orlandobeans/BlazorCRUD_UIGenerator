@@ -870,6 +870,21 @@ public sealed class CleanArchitectureGeneratorTests : IDisposable
     }
 
     [Fact]
+    public void Generate_FileFieldWithCodeBlock_IsSplitIntoCodeBehind()
+    {
+        GenerateWithUi();
+        var markup = Path.Combine(_root, "src/Crm.WebUI/Shared/Components/FileField.razor");
+        Assert.DoesNotContain("@code", File.ReadAllText(markup));
+        Assert.Contains("public partial class FileField", Read("src/Crm.WebUI/Shared/Components/FileField.razor.cs"));
+        File.WriteAllText(markup, File.ReadAllText(markup) + "\n@code {\n    bool _busy;\n}\n"); // as generated before
+
+        var result = GenerateWithUi(Order());
+
+        Assert.Contains("src/Crm.WebUI/Shared/Components/FileField.razor", result.Overwritten);
+        Assert.DoesNotContain("@code", File.ReadAllText(markup));
+    }
+
+    [Fact]
     public void Generate_UiFromBeforeCompositeKeys_IsPatchedOnce()
     {
         GenerateWithUi();

@@ -39,6 +39,7 @@ public static class UiSolutionTemplates
         yield return ($"{web}/ApiClients/Lookup.cs", Lookup(n));
         yield return ($"{web}/ApiClients/KeyPath.cs", KeyPath(n));
         yield return ($"{web}/Shared/Components/FileField.razor", FileField());
+        yield return ($"{web}/Shared/Components/FileField.razor.cs", FileFieldCode(n));
         yield return ($"{web}/wwwroot/js/files.js", FilesScript());
 
         yield return ($"{web}/Pages/Layout/MainLayout.razor", MainLayout());
@@ -394,31 +395,31 @@ public static class UiSolutionTemplates
 
         """;
 
-    static string FileField() => """
+    // The C# lives in FileField.razor.cs: Visual Studio's Razor editor misreads generic calls such as
+    // InvokeAsync<IJSObjectReference> inside lambdas in an @code block as markup.
+    internal static string FileField() => """
         @* A binary column in a dialog: its size, and Download, Upload or Replace, and Clear when it may be empty. *@
-        @inject IJSRuntime JS
-        @inject ISnackbar Snackbar
 
         <MudItem xs="12" sm="6">
             <MudText Typo="Typo.caption" Class="d-block">@Label</MudText>
             <div class="d-flex align-center gap-2 flex-wrap">
-                <MudText Typo="Typo.body2">@(Size is > 0 ? FormatSize(Size.Value) : "Empty")</MudText>
+                <MudText Typo="Typo.body2">@SizeText</MudText>
                 @if (Disabled)
                 {
                     <MudText Typo="Typo.caption">@DisabledText</MudText>
                 }
                 else
                 {
-                    @if (Size is > 0)
+                    @if (HasContent)
                     {
                         <MudButton Size="MudBlazor.Size.Small" StartIcon="@Icons.Material.Filled.Download" Disabled="_busy" OnClick="DownloadAsync">Download</MudButton>
                     }
                     <MudFileUpload T="IBrowserFile" FilesChanged="UploadAsync" Disabled="_busy">
                         <ActivatorContent>
-                            <MudButton Size="MudBlazor.Size.Small" StartIcon="@Icons.Material.Filled.Upload" Disabled="_busy">@(Size is > 0 ? "Replace" : "Upload")</MudButton>
+                            <MudButton Size="MudBlazor.Size.Small" StartIcon="@Icons.Material.Filled.Upload" Disabled="_busy">@UploadText</MudButton>
                         </ActivatorContent>
                     </MudFileUpload>
-                    @if (Clear is not null && Size is > 0)
+                    @if (CanClear)
                     {
                         <MudButton Size="MudBlazor.Size.Small" Color="Color.Error" StartIcon="@Icons.Material.Filled.Clear" Disabled="_busy" OnClick="ClearAsync">Clear</MudButton>
                     }
@@ -430,7 +431,22 @@ public static class UiSolutionTemplates
             </div>
         </MudItem>
 
-        @code {
+        """;
+
+    static string FileFieldCode(string n) => $$"""
+        using {{n}}.WebUI.ApiClients;
+        using Microsoft.AspNetCore.Components;
+        using Microsoft.AspNetCore.Components.Forms;
+        using Microsoft.JSInterop;
+        using MudBlazor;
+
+        namespace {{n}}.WebUI.Shared.Components;
+
+        public partial class FileField
+        {
+            [Inject] IJSRuntime JS { get; set; } = null!;
+            [Inject] ISnackbar Snackbar { get; set; } = null!;
+
             [Parameter, EditorRequired] public string Label { get; set; } = "";
 
             /// <summary>Size in bytes; null when empty.</summary>
@@ -454,13 +470,23 @@ public static class UiSolutionTemplates
 
             bool _busy;
 
+            bool HasContent => Size.GetValueOrDefault() > 0;
+
+            bool CanClear => Clear is not null && HasContent;
+
+            string SizeText => HasContent ? FormatSize(Size.GetValueOrDefault()) : "Empty";
+
+            string UploadText => HasContent ? "Replace" : "Upload";
+
             async Task DownloadAsync() => await RunAsync(async () =>
             {
-                if (await Download() is { } file)
+                var file = await Download();
+                if (file is null)
                 {
-                    await using var module = await JS.InvokeAsync<IJSObjectReference>("import", "./js/files.js");
-                    await module.InvokeVoidAsync("saveFile", file.FileName, file.ContentType, file.Content);
+                    return;
                 }
+                await using var module = await JS.InvokeAsync<IJSObjectReference>("import", "./js/files.js");
+                await module.InvokeVoidAsync("saveFile", file.FileName, file.ContentType, file.Content);
             });
 
             async Task UploadAsync(IBrowserFile? file)
@@ -505,12 +531,14 @@ public static class UiSolutionTemplates
                 }
             }
 
-            static string FormatSize(long bytes) => bytes switch
+            static string FormatSize(long bytes)
             {
-                < 1024 => $"{bytes} bytes",
-                < 1024 * 1024 => $"{bytes / 1024.0:0.#} KB",
-                _ => $"{bytes / (1024.0 * 1024):0.#} MB",
-            };
+                if (bytes < 1024)
+                {
+                    return $"{bytes} bytes";
+                }
+                return bytes < 1024 * 1024 ? $"{bytes / 1024.0:0.#} KB" : $"{bytes / (1024.0 * 1024):0.#} MB";
+            }
         }
 
         """;
