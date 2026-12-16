@@ -142,7 +142,14 @@ public static class TestTemplates
     /// <summary>Tests for one table: create, read, list, update (and stale updates), validation and delete.</summary>
     public static string FeatureTests(string n, EntityDefinition e)
     {
-        var key = e.Key;
+        // A composite key comes back from create as a {Name}Key record; queries and commands take its parts.
+        var ids = e.HasCompositeKey ? e.KeyValues("id") : "id";
+        var byId = $"new Get{e.Name}ByIdQuery({ids})";
+        var keyAssert = e.HasCompositeKey
+            ? $"Assert.Equal(id, new {e.KeyTypeName}({e.KeyValues("item")}));"
+            : $"Assert.Equal(id, item.{e.Key.Name});";
+        var rowMatch = e.HasCompositeKey ? e.KeyMatch("x", "id") : $"x.{e.Key.Name} == id";
+        var missing = string.Join(", ", e.Keys.Select(MissingKey));
         var dto = $"{e.Name}Dto";
         var create = e.CreateProperties.ToList();
         var update = e.UpdateProperties.ToList();
@@ -163,9 +170,9 @@ public static class TestTemplates
                     await using var host = new TestHost();
 
                     var id = await host.Send(NewCreate(1));
-                    var item = await host.Send(new Get{{e.Name}}ByIdQuery(id));
+                    var item = await host.Send({{byId}});
 
-                    Assert.Equal(id, item.{{key.Name}});{{(text is not null && create.Contains(text) ? $"\n        Assert.Equal(NewCreate(1).{text.Name}, item.{text.Name});" : "")}}{{(createdOn is not null ? $"\n        Assert.Equal({(createdOn.ClrType == "DateTime" ? "host.Clock.Now.UtcDateTime" : "host.Clock.Now")}, item.{createdOn.Name});" : "")}}
+                    {{keyAssert}}{{(text is not null && create.Contains(text) ? $"\n        Assert.Equal(NewCreate(1).{text.Name}, item.{text.Name});" : "")}}{{(createdOn is not null ? $"\n        Assert.Equal({(createdOn.ClrType == "DateTime" ? "host.Clock.Now.UtcDateTime" : "host.Clock.Now")}, item.{createdOn.Name});" : "")}}
                 }
             """,
             $$"""
@@ -190,7 +197,7 @@ public static class TestTemplates
                 {
                     await using var host = new TestHost();
 
-                    await Assert.ThrowsAsync<NotFoundException>(() => host.Send(new Get{{e.Name}}ByIdQuery({{MissingKey(key)}})));
+                    await Assert.ThrowsAsync<NotFoundException>(() => host.Send(new Get{{e.Name}}ByIdQuery({{missing}})));
                 }
             """,
         };
@@ -203,11 +210,11 @@ public static class TestTemplates
                     {
                         await using var host = new TestHost();
                         var id = await host.Send(NewCreate(1));
-                        var read = await host.Send(new Get{{e.Name}}ByIdQuery(id));
+                        var read = await host.Send({{byId}});
 
                         await host.Send(NewUpdate(id, read, 2));
 
-                        var item = await host.Send(new Get{{e.Name}}ByIdQuery(id));{{(text is not null ? $"\n        Assert.Equal(NewUpdate(id, read, 2).{text.Name}, item.{text.Name});" : $"\n        Assert.Equal(id, item.{key.Name});")}}
+                        var item = await host.Send({{byId}});{{(text is not null ? $"\n        Assert.Equal(NewUpdate(id, read, 2).{text.Name}, item.{text.Name});" : $"\n        {keyAssert}")}}
                     }
                 """);
         }
@@ -220,7 +227,7 @@ public static class TestTemplates
                     {
                         await using var host = new TestHost();
                         var id = await host.Send(NewCreate(1));
-                        var read = await host.Send(new Get{{e.Name}}ByIdQuery(id));
+                        var read = await host.Send({{byId}});
 
                         // Someone else saved it after this client read it: the client's {{token.Name}} no longer matches.
                         var stale = NewUpdate(id, read, 2) with { {{token.Name}} = {{OtherValue(token)}} };
@@ -236,7 +243,7 @@ public static class TestTemplates
                         {
                             await using var host = new TestHost();
                             var id = await host.Send(NewCreate(1));
-                            var read = await host.Send(new Get{{e.Name}}ByIdQuery(id));
+                            var read = await host.Send({{byId}});
 
                             await Assert.ThrowsAsync<ValidationException>(() => host.Send(NewUpdate(id, read, 2) with { {{token.Name}} = null }));
                         }
@@ -270,6 +277,56 @@ public static class TestTemplates
                 """);
         }
 
+        foreach (var file in e.BinaryProperties)
+        {
+            var length = Math.Min(4, file.MaxLength ?? 4);
+            var bytes = string.Join(", ", Enumerable.Range(1, length));
+            tests.Add($$"""
+                    [Fact]
+                    public async Task {{file.Name}}_upload_is_read_back_and_its_size_listed()
+                    {
+                        await using var host = new TestHost();
+                        var id = await host.Send(NewCreate(1));
+                        byte[] content = [{{bytes}}];
+
+                        await host.Send(new Set{{e.Name}}{{file.Name}}Command({{ids}}, content));
+
+                        Assert.Equal(content, await host.Send(new Get{{e.Name}}{{file.Name}}Query({{ids}})));
+                        Assert.Equal({{length}}, (await host.Send({{byId}})).{{file.SizeName}});
+                    }
+                """);
+            if (file.IsNullable)
+            {
+                tests.Add($$"""
+                        [Fact]
+                        public async Task {{file.Name}}_can_be_cleared()
+                        {
+                            await using var host = new TestHost();
+                            var id = await host.Send(NewCreate(1));
+                            await host.Send(new Set{{e.Name}}{{file.Name}}Command({{ids}}, [{{bytes}}]));
+
+                            await host.Send(new Set{{e.Name}}{{file.Name}}Command({{ids}}, null));
+
+                            Assert.Null(await host.Send(new Get{{e.Name}}{{file.Name}}Query({{ids}})));
+                            Assert.Null((await host.Send({{byId}})).{{file.SizeName}});
+                        }
+                    """);
+            }
+            if (file.MaxLength is { } max)
+            {
+                tests.Add($$"""
+                        [Fact]
+                        public async Task {{file.Name}}_larger_than_the_column_is_invalid()
+                        {
+                            await using var host = new TestHost();
+                            var id = await host.Send(NewCreate(1));
+
+                            await Assert.ThrowsAsync<ValidationException>(() => host.Send(new Set{{e.Name}}{{file.Name}}Command({{ids}}, new byte[{{max + 1}}])));
+                        }
+                    """);
+            }
+        }
+
         tests.Add(isDeleted is null
             ? $$"""
                     [Fact]
@@ -278,10 +335,10 @@ public static class TestTemplates
                         await using var host = new TestHost();
                         var id = await host.Send(NewCreate(1));
 
-                        await host.Send(new Delete{{e.Name}}Command(id));
+                        await host.Send(new Delete{{e.Name}}Command({{ids}}));
 
-                        await Assert.ThrowsAsync<NotFoundException>(() => host.Send(new Get{{e.Name}}ByIdQuery(id)));
-                        Assert.False(await host.ReadAsync(db => db.Set<{{e.Name}}>().AnyAsync(x => x.{{key.Name}} == id)));
+                        await Assert.ThrowsAsync<NotFoundException>(() => host.Send({{byId}}));
+                        Assert.False(await host.ReadAsync(db => db.Set<{{e.Name}}>().AnyAsync(x => {{rowMatch}})));
                     }
                 """
             : $$"""
@@ -291,23 +348,23 @@ public static class TestTemplates
                         await using var host = new TestHost();
                         var id = await host.Send(NewCreate(1));
 
-                        await host.Send(new Delete{{e.Name}}Command(id));
+                        await host.Send(new Delete{{e.Name}}Command({{ids}}));
 
-                        await Assert.ThrowsAsync<NotFoundException>(() => host.Send(new Get{{e.Name}}ByIdQuery(id)));
-                        var row = await host.ReadAsync(db => db.Set<{{e.Name}}>().IgnoreQueryFilters().SingleAsync(x => x.{{key.Name}} == id));
+                        await Assert.ThrowsAsync<NotFoundException>(() => host.Send({{byId}}));
+                        var row = await host.ReadAsync(db => db.Set<{{e.Name}}>().IgnoreQueryFilters().SingleAsync(x => {{rowMatch}}));
                         Assert.True(row.{{isDeleted.Name}} == true);
                     }
                 """);
 
         var createValues = create.Select(p => $"{p.Name} = {SampleValue(p)},");
-        var updateValues = update.Select(p => $"{p.Name} = {SampleValue(p)},")
+        var updateValues = e.Keys.Select(k => e.HasCompositeKey ? $"{k.Name} = id.{k.Name}," : $"{k.Name} = id,")
+            .Concat(update.Select(p => $"{p.Name} = {SampleValue(p)},"))
             .Concat(token is null ? [] : [$"{token.Name} = read.{token.Name},"]);
         var newUpdate = update.Count == 0 && token is null ? "" : $$"""
 
 
-                static Update{{e.Name}}Command NewUpdate({{key.ClrType}} id, {{dto}} read, int i) => new()
+                static Update{{e.Name}}Command NewUpdate({{e.KeyTypeName}} id, {{dto}} read, int i) => new()
                 {
-                    {{key.Name}} = id,
             {{string.Join("\n", updateValues.Select(v => "        " + v))}}
                 };
             """;

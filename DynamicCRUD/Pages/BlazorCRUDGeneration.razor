@@ -265,12 +265,14 @@
             </div>
         </div>
         <div class="col-12 mt-3" id="BatchTables">
-            <label class="col-form-label col-form-label-sm">
-                Several tables at once: tick them and generate them together, each with its columns' defaults. They are
-                generated in an order that gives every foreign key its dropdown (the tables it points at first).
-                The table filter above narrows this list.
-            </label>
-            <div class="border rounded p-2" style="max-height: 220px; overflow-y: auto; columns: 4; font-size: smaller">
+            <div class="mb-1">
+                <label class="col-form-label col-form-label-sm pb-0">Several tables at once</label>
+                <div class="hint small">
+                    Tick them and generate them together, each with its columns' defaults. They are generated in an order
+                    that gives every foreign key its dropdown (the tables it points at first). The table filter above narrows this list.
+                </div>
+            </div>
+            <div class="border rounded p-2 batch-tables small">
                 @foreach (var table in databaseTables.Select(t => t.Tablename!))
                 {
                     <div class="form-check">

@@ -8,6 +8,13 @@
       "port": 5026
     },
     {
+      "name": "DynamicCRUDSeparateBuild",
+      "runtimeExecutable": "cmd",
+      "runtimeArgs": ["/c", "cd DynamicCRUD && dotnet run --artifacts-path %TEMP%\\DynamicCRUD-preview --urls http://localhost:5027"],
+      "port": 5027,
+      "autoPort": false
+    },
+    {
       "name": "CrmCleanArchApi",
       "runtimeExecutable": "cmd",
       "runtimeArgs": ["/c", "cd /d C:\\Users\\orlan\\source\\CrmCleanArch && dotnet run --project src/Crm.WebApi"],

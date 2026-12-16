@@ -15,14 +15,16 @@ public static class UiFeatureTemplates
 
     /// <param name="lookups">Foreign keys whose table is generated: dropdowns in the dialog, names in the list.</param>
     /// <param name="secured">The UI has roles (Auth/AppRoles.cs): buttons the signed-in user's roles don't allow are hidden.</param>
+    /// <param name="relations">Foreign keys of several columns whose (composite-key) table is generated: related lists.</param>
     public static IEnumerable<(string Path, string Content)> All(
-        string n, EntityDefinition e, IReadOnlyList<ForeignKeyLookup>? lookups = null, bool secured = false)
+        string n, EntityDefinition e, IReadOnlyList<ForeignKeyLookup>? lookups = null, bool secured = false,
+        IReadOnlyList<CompositeRelation>? relations = null)
     {
         var web = UiSolutionTemplates.ProjectFolder(n);
         lookups ??= [];
         yield return ($"{web}/Models/{e.Name}Model.cs", Model(n, e));
         yield return ($"{web}/ApiClients/{e.Name}ApiClient.cs", ApiClient(n, e));
-        var index = IndexPage(e, lookups);
+        var index = IndexPage(e, lookups, relations ?? []);
         yield return ($"{web}/Pages/{e.PluralName}/Index.razor", secured ? GuardButtons(e, index) : index);
         yield return ($"{web}/Pages/{e.PluralName}/{e.Name}Dialog.razor", Dialog(e, lookups));
     }
@@ -34,7 +36,7 @@ public static class UiFeatureTemplates
     static string Model(string n, EntityDefinition e)
     {
         var lines = new List<string>();
-        foreach (var p in e.PublicProperties)
+        foreach (var p in e.DtoProperties)
         {
             // The API fills audit columns, so the form never asks for them.
             var needsRequired = p.Audit == AuditRole.None
@@ -45,11 +47,30 @@ public static class UiFeatureTemplates
             lines.Add($"public {ModelType(p)} {p.Name} {{ get; set; }}{ModelInitializer(p)}");
             lines.Add("");
         }
+        foreach (var p in e.BinaryProperties)
+        {
+            // The API sends a file column's size only; FileField downloads and uploads the content.
+            lines.Add($"/// <summary>Size of {Escape(p.Label)} in bytes; null when it is empty.</summary>");
+            lines.Add($"public int? {p.SizeName} {{ get; set; }}");
+            lines.Add("");
+        }
         if (lines.Count > 0) lines.RemoveAt(lines.Count - 1);
+
+        var keyRecord = !e.HasCompositeKey ? "" : $$"""
+
+            /// <summary>Identifies a {{Words(e.Name).ToLowerInvariant()}}, and is its address in the API, e.g. {{e.RouteSegment}}/7/2.</summary>
+            public sealed record {{e.KeyTypeName}}({{e.KeyParameters}}) : IKeyPath
+            {
+                public string ToPath() => {{"$\"" + string.Join("/", e.Keys.Select(k => $"{{Uri.EscapeDataString({k.Name}.ToString()!)}}")) + "\""}};
+
+                public static {{e.KeyTypeName}} Of({{e.Name}}Model model) => new({{e.KeyValues("model")}});
+            }
+
+            """;
 
         return $$"""
             {{Header}}
-            using System.ComponentModel.DataAnnotations;
+            using System.ComponentModel.DataAnnotations;{{(e.HasCompositeKey ? $"\nusing {n}.WebUI.ApiClients;" : "")}}
 
             namespace {{n}}.WebUI.Models;
 
@@ -58,7 +79,7 @@ public static class UiFeatureTemplates
             {
             {{Join(lines, 4)}}
             }
-
+            {{keyRecord}}
             """;
     }
 
@@ -78,7 +99,7 @@ public static class UiFeatureTemplates
         namespace {{n}}.WebUI.ApiClients;
 
         public sealed class {{e.Name}}ApiClient(HttpClient http)
-            : CrudApiClient<{{e.Name}}Model, {{e.Key.ClrType}}>(http, "api/{{e.RouteSegment}}");
+            : CrudApiClient<{{e.Name}}Model, {{e.KeyTypeName}}>(http, "api/{{e.RouteSegment}}");
 
         """;
 
@@ -106,10 +127,14 @@ public static class UiFeatureTemplates
         return page;
     }
 
-    static string IndexPage(EntityDefinition e, IReadOnlyList<ForeignKeyLookup> lookups)
+    static string IndexPage(EntityDefinition e, IReadOnlyList<ForeignKeyLookup> lookups, IReadOnlyList<CompositeRelation> relations)
     {
         var columns = ListColumns(e, lookups);
-        var display = columns.FirstOrDefault(p => p.IsString) ?? e.Key;
+        // How the delete confirmation names the record: its first text column, else its key.
+        var display = columns.FirstOrDefault(p => p.IsString) is { } text ? $"item.{text.Name}"
+            : e.HasCompositeKey ? $"{e.KeyTypeName}.Of(item).ToPath()"
+            : $"item.{e.Key.Name}";
+        var itemKey = e.HasCompositeKey ? $"{e.KeyTypeName}.Of(item)" : $"item.{e.Key.Name}";
         var shownLookups = lookups.Where(l => columns.Contains(l.Property)).ToList();
         var lookupOf = shownLookups.ToDictionary(l => l.Property.Name);
         var title = Html(Words(e.PluralName));
@@ -125,6 +150,13 @@ public static class UiFeatureTemplates
             if (lookups.Count(o => o.EntityName == l.EntityName) > 1) text += $" ({l.Label})";
             return $"\n@attribute [RelatedList(\"{l.EntityName}\", \"{text.Replace("\"", "\\\"")}\", \"{e.RouteSegment}\", \"{Camel(l.Property.Name)}\")]";
         });
+        // Foreign keys of several columns: one parameter per column, in the parent's key order.
+        relatedLists = relatedLists.Concat(relations.Select(r =>
+        {
+            var text = Words(e.PluralName);
+            if (relations.Count(o => o.EntityName == r.EntityName) + lookups.Count(o => o.EntityName == r.EntityName) > 1) text += $" ({r.Label})";
+            return $"\n@attribute [RelatedList(\"{r.EntityName}\", \"{text.Replace("\"", "\\\"")}\", \"{e.RouteSegment}\", \"{string.Join(",", r.Properties.Select(p => Camel(p.Name)))}\")]";
+        }));
         var searchLabels = e.SearchProperties.Select(p => p.Label.ToLowerInvariant()).ToList();
 
         string Caption(PropertyDefinition p) => Html(lookupOf.TryGetValue(p.Name, out var l) ? l.Label : p.Label);
@@ -295,7 +327,7 @@ public static class UiFeatureTemplates
 
                 async Task OpenDialog({{model}}? item)
                 {
-                    var parameters = new DialogParameters<{{e.Name}}Dialog> { { x => x.Id, item?.{{e.Key.Name}} } };
+                    var parameters = new DialogParameters<{{e.Name}}Dialog> { { x => x.Id, {{(e.HasCompositeKey ? $"item is null ? null : {itemKey}" : $"item?.{e.Key.Name}")}} } };
                     var options = new DialogOptions { CloseButton = true, MaxWidth = MaxWidth.Medium, FullWidth = true };
                     var dialog = await DialogService.ShowAsync<{{e.Name}}Dialog>(item is null ? "New {{singular}}" : "Edit {{singular}}", parameters, options);
                     var result = await dialog.Result;
@@ -309,7 +341,7 @@ public static class UiFeatureTemplates
                 {
                     var confirm = await DialogService.ShowMessageBox(
                         "Delete {{singular}}",
-                        $"Delete {{lowerSingular}} '{item.{{display.Name}}}'? This cannot be undone.",
+                        $"Delete {{lowerSingular}} '{{{display}}}'? This cannot be undone.",
                         yesText: "Delete", cancelText: "Cancel");
                     if (confirm != true)
                     {
@@ -318,7 +350,7 @@ public static class UiFeatureTemplates
 
                     try
                     {
-                        await Api.DeleteAsync(item.{{e.Key.Name}});
+                        await Api.DeleteAsync({{itemKey}});
                         Snackbar.Add("{{singular}} deleted.", Severity.Success);
                         if (_table is not null)
                         {
@@ -337,8 +369,7 @@ public static class UiFeatureTemplates
 
     static string Dialog(EntityDefinition e, IReadOnlyList<ForeignKeyLookup> lookups)
     {
-        var key = e.Key;
-        var (parameterType, keyArgument) = key.ClrType switch
+        var (parameterType, keyArgument) = e.HasCompositeKey ? ($"{e.KeyTypeName}?", "Id!") : e.Key.ClrType switch
         {
             "string" => ("string?", "Id!"),
             var type => ($"{type}?", "Id!.Value"),
@@ -346,7 +377,9 @@ public static class UiFeatureTemplates
         var singular = Html(Words(e.Name));
         var model = $"{e.Name}Model";
         var editable = e.UpdateProperties.ToList();
-        var lookupOf = lookups.Where(l => editable.Contains(l.Property)).ToDictionary(l => l.Property.Name);
+        // In a composite key, columns that are foreign keys (e.g. a link table's OrderId) get dropdowns for new records.
+        var keyLookups = lookups.Where(l => e.HasCompositeKey && l.Property.IsKey).ToList();
+        var lookupOf = lookups.Where(l => editable.Contains(l.Property) || keyLookups.Contains(l)).ToDictionary(l => l.Property.Name);
         string? FieldFor(PropertyDefinition p) => lookupOf.TryGetValue(p.Name, out var l) ? LookupField(l) : Field(p);
         var fields = editable.Select(FieldFor).Where(f => f is not null).Cast<string>().ToList();
         var skipped = editable.Where(p => FieldFor(p) is null).Select(p => p.Name).ToList();
@@ -451,13 +484,59 @@ public static class UiFeatureTemplates
                 }{{currentLookupMethod}}
             """;
 
-        var keyField = key.IsDatabaseGenerated || Field(key) is null
+        // New records type (or pick) the key columns the database doesn't generate; saved ones show them read-only.
+        var keyInputs = e.Keys.Where(k => !k.IsDatabaseGenerated)
+            .Select(k => lookupOf.TryGetValue(k.Name, out var l) ? LookupField(l) : Field(k))
+            .Where(f => f is not null).Cast<string>().ToList();
+        var keyField = keyInputs.Count == 0
             ? ""
             : $$"""
             @if (IsNew)
             {
-            {{Indent(Field(key)!, 4)}}
+            {{Join(keyInputs, 4)}}
             }
+            """;
+        var keyDisplays = e.Keys.Select(k => $$"""
+            <MudItem xs="12" sm="6">
+                <MudTextField T="string" Value="{{(lookupOf.TryGetValue(k.Name, out var l) ? $"@({l.Field}?.Name ?? _model.{k.Name}.ToString())" : $"@_model.{k.Name}.ToString()")}}" Label="{{Html(lookupOf.TryGetValue(k.Name, out var kl) ? kl.Label : k.Label)}}" ReadOnly="true" />
+            </MudItem>
+            """);
+        var relatedKey = e.HasCompositeKey ? "Id!.ToPath()" : $"{keyArgument}.ToString()";
+
+        // Binary columns: FileField downloads, uploads and clears them through their own endpoints, once the record exists.
+        var files = e.BinaryProperties.ToList();
+        var fileFields = files.Select(p => $"<FileField Label=\"{Html(p.Label)}\" Size=\"@_model.{p.SizeName}\"" +
+            (p.MaxLength is { } max ? $" MaxSize=\"{max}\"" : "") + " Disabled=\"IsNew\"\n" +
+            $"           Download=\"@(() => Api.DownloadAsync({keyArgument}, \"{FeatureTemplates.FileSegment(p)}\"))\"\n" +
+            $"           Upload=\"@((content, name) => UploadFileAsync(\"{FeatureTemplates.FileSegment(p)}\", content, name))\"" +
+            (p.IsNullable ? $"\n           Clear=\"@(() => ClearFileAsync(\"{FeatureTemplates.FileSegment(p)}\"))\"" : "") + " />");
+        // After an upload the record has a new size, and a new concurrency token if it has one: read them, so a later
+        // Save isn't refused as a conflict with the dialog's own upload.
+        var refreshed = files.Select(p => p.SizeName)
+            .Concat(e.DtoProperties.Where(p => p == e.ConcurrencyProperty || p.Audit is AuditRole.ChangedOn or AuditRole.ChangedBy).Select(p => p.Name))
+            .Distinct()
+            .Select(name => $"_model.{name} = saved.{name};");
+        var fileMethods = files.Count == 0 ? "" : $$"""
+
+
+                async Task UploadFileAsync(string column, Stream content, string fileName)
+                {
+                    await Api.UploadAsync({{keyArgument}}, column, content, fileName);
+                    await RefreshFileColumnsAsync();
+                }
+
+                async Task ClearFileAsync(string column)
+                {
+                    await Api.ClearFileAsync({{keyArgument}}, column);
+                    await RefreshFileColumnsAsync();
+                }
+
+                /// <summary>Reads what an upload changed: sizes{{(e.ConcurrencyProperty is not null ? " and the concurrency token" : "")}}.</summary>
+                async Task RefreshFileColumnsAsync()
+                {
+                    var saved = await Api.GetAsync({{keyArgument}});
+            {{Join(refreshed, 8)}}
+                }
             """;
 
         var skippedNote = skipped.Count == 0
@@ -482,17 +561,15 @@ public static class UiFeatureTemplates
                             <MudGrid>
                                 @if (!IsNew)
                                 {
-                                    <MudItem xs="12" sm="6">
-                                        <MudTextField T="string" Value="@_model.{{key.Name}}.ToString()" Label="{{Html(key.Label)}}" ReadOnly="true" />
-                                    </MudItem>
+            {{Join(keyDisplays, 24)}}
                                 }
             {{Indent(keyField, 20)}}
-            {{Join(fields, 20)}}
+            {{Join(fields.Concat(fileFields), 20)}}
                             </MudGrid>
                         </EditForm>
                         @if (!IsNew)
                         {
-                            <RelatedRecords Entity="{{e.Name}}" Key="@({{keyArgument}}.ToString())" OnOpen="Cancel" />
+                            <RelatedRecords Entity="{{e.Name}}" Key="@({{relatedKey}})" OnOpen="Cancel" />
                         }
                     }
                     else if (_error is null)
@@ -590,7 +667,7 @@ public static class UiFeatureTemplates
 
                 static string PropertyName(string field) =>
                     typeof({{model}}).GetProperties()
-                        .FirstOrDefault(p => string.Equals(p.Name, field, StringComparison.OrdinalIgnoreCase))?.Name ?? field;{{lookupMethods}}
+                        .FirstOrDefault(p => string.Equals(p.Name, field, StringComparison.OrdinalIgnoreCase))?.Name ?? field;{{lookupMethods}}{{fileMethods}}
             }
 
             """;

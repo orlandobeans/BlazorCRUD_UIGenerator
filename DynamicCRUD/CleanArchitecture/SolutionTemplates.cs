@@ -43,6 +43,7 @@ public static class SolutionTemplates
         yield return ($"src/{n}.WebApi/Program.cs", Program(n));
         yield return ($"src/{n}.WebApi/Infrastructure/GlobalExceptionHandler.cs", GlobalExceptionHandler(n));
         yield return ($"src/{n}.WebApi/Infrastructure/HttpCurrentUser.cs", HttpCurrentUser(n));
+        yield return (FileContentPath(n), FileContent(n));
         yield return ($"src/{n}.WebApi/appsettings.json", AppSettings());
         yield return ($"src/{n}.WebApi/appsettings.Development.json", AppSettingsDevelopment());
         yield return ($"src/{n}.WebApi/Properties/launchSettings.json", LaunchSettings());
@@ -176,6 +177,49 @@ public static class SolutionTemplates
                 var name = user.UserName ?? user.UserId;
                 return name is not null && maxLength is { } max && name.Length > max ? name[..max] : name;
             }
+        }
+
+        """;
+
+    public static string FileContentPath(string n) => $"src/{n}.WebApi/Infrastructure/FileContent.cs";
+
+    /// <summary>Helpers for the endpoints of binary columns: reading uploads and naming downloads.</summary>
+    static string FileContent(string n) => $$"""
+        namespace {{n}}.WebApi.Infrastructure;
+
+        /// <summary>
+        /// Reads uploaded files and names downloads for binary columns. The database keeps only the bytes, so the type is
+        /// recognised from the first bytes for common formats (otherwise application/octet-stream and .bin).
+        /// </summary>
+        public static class FileContent
+        {
+            static readonly (byte[] Signature, int Offset, string ContentType, string Extension)[] Formats =
+            [
+                ([0x89, 0x50, 0x4E, 0x47], 0, "image/png", ".png"),
+                ([0xFF, 0xD8, 0xFF], 0, "image/jpeg", ".jpg"),
+                ("GIF8"u8.ToArray(), 0, "image/gif", ".gif"),
+                ("WEBP"u8.ToArray(), 8, "image/webp", ".webp"),
+                ("%PDF"u8.ToArray(), 0, "application/pdf", ".pdf"),
+                ([0x50, 0x4B, 0x03, 0x04], 0, "application/zip", ".zip"),
+            ];
+
+            public static async Task<byte[]> ReadAsync(IFormFile file, CancellationToken cancellationToken)
+            {
+                using var stream = new MemoryStream();
+                await file.CopyToAsync(stream, cancellationToken);
+                return stream.ToArray();
+            }
+
+            public static string TypeOf(byte[] content) => Find(content)?.ContentType ?? "application/octet-stream";
+
+            /// <summary>A download name: <paramref name="name"/> plus the extension of the content's type.</summary>
+            public static string Name(string name, byte[] content) => name + (Find(content)?.Extension ?? ".bin");
+
+            static (byte[] Signature, int Offset, string ContentType, string Extension)? Find(byte[] content) =>
+                Formats.FirstOrDefault(f => content.Length >= f.Offset + f.Signature.Length
+                    && content.AsSpan(f.Offset, f.Signature.Length).SequenceEqual(f.Signature)) is { Signature: not null } found
+                    ? found
+                    : null;
         }
 
         """;

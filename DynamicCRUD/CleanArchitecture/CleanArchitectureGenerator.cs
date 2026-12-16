@@ -48,10 +48,10 @@ public static partial class CleanArchitectureGenerator
 
     static IEnumerable<(string Path, string Content)> FeatureFiles(
         string solutionName, EntityDefinition entity, bool includeUi, IReadOnlyList<ForeignKeyLookup>? lookups = null,
-        UserTable? users = null, bool apiRoles = false, bool uiRoles = false) =>
+        UserTable? users = null, bool apiRoles = false, bool uiRoles = false, IReadOnlyList<CompositeRelation>? relations = null) =>
         (includeUi
             ? FeatureTemplates.All(solutionName, entity, users, apiRoles)
-                .Concat(UiFeatureTemplates.All(solutionName, entity, lookups ?? [], uiRoles))
+                .Concat(UiFeatureTemplates.All(solutionName, entity, lookups ?? [], uiRoles, relations))
             : FeatureTemplates.All(solutionName, entity, users, apiRoles))
         .Append((TestTemplates.FeatureTestsPath(solutionName, entity), TestTemplates.FeatureTests(solutionName, entity)));
 
@@ -65,7 +65,8 @@ public static partial class CleanArchitectureGenerator
     {
         var lookups = new List<ForeignKeyLookup>();
         var configurations = Path.Combine(rootFolder, "src", $"{solutionName}.Infrastructure", "Persistence", "Configurations");
-        foreach (var property in entity.ForeignKeyFilters.Where(p => p.ReferencedTable is not null))
+        // Foreign keys of several columns can't be a dropdown: ResolveRelations links them instead.
+        foreach (var property in entity.ForeignKeyFilters.Where(p => p.ReferencedTable is not null && p.CompositeForeignKey is null))
         {
             var (schema, table) = SplitTableName(property.ReferencedTable!);
             string? name = null, plural = null;
@@ -79,7 +80,7 @@ public static partial class CleanArchitectureGenerator
             {
                 (name, plural) = (found, foundPlural);
                 var controller = Path.Combine(rootFolder, "src", $"{solutionName}.WebApi", "Controllers", $"{foundPlural}Controller.cs");
-                if (!File.Exists(controller) || !File.ReadAllText(controller).Contains("[HttpGet(\"lookup\")]", StringComparison.Ordinal))
+                if (!HasCompositeKey(configurations, found) && (!File.Exists(controller) || !File.ReadAllText(controller).Contains("[HttpGet(\"lookup\")]", StringComparison.Ordinal)))
                 {
                     notes.Add($"{property.Name} has a dropdown of {found} records. Regenerate {found} too: its API needs the " +
                         "lookup endpoint that this version of the generator adds.");
@@ -92,6 +93,10 @@ public static partial class CleanArchitectureGenerator
                     $"Generate that table, then regenerate {entity.Name}, to get a dropdown.");
                 continue;
             }
+            if (name == entity.Name ? entity.HasCompositeKey : HasCompositeKey(configurations, name))
+            {
+                continue; // a single column can't hold a composite key, so there is no dropdown to show
+            }
             var ownedByUser = users is not null && name == users.EntityName && UserTables.IsOwnerColumn(property.Name);
             if (ownedByUser && name != entity.Name && !ControllerHas(rootFolder, solutionName, plural, "[HttpGet(\"me\")]"))
             {
@@ -101,6 +106,45 @@ public static partial class CleanArchitectureGenerator
             lookups.Add(new ForeignKeyLookup(property, name, $"api/{plural.ToLowerInvariant()}", LookupLabel(property.Label), ownedByUser));
         }
         return lookups;
+    }
+
+    /// <summary>
+    /// For each foreign key of several columns that refers to a generated table's whole primary key, the related list it
+    /// gives that table's records (its UI links to this table's matching records). Others stay plain filters.
+    /// </summary>
+    static List<CompositeRelation> ResolveRelations(string rootFolder, string solutionName, EntityDefinition entity, List<string> notes)
+    {
+        var relations = new List<CompositeRelation>();
+        var configurations = Path.Combine(rootFolder, "src", $"{solutionName}.Infrastructure", "Persistence", "Configurations");
+        foreach (var foreignKey in entity.CompositeForeignKeys)
+        {
+            var columns = string.Join(", ", foreignKey.Properties.Select(p => p.Name));
+            if (!foreignKey.ReferencesPrimaryKey)
+            {
+                notes.Add($"({columns}) refers to {foreignKey.ReferencedTable} by columns other than its primary key, so they are plain inputs and list filters.");
+                continue;
+            }
+            var (schema, table) = SplitTableName(foreignKey.ReferencedTable);
+            var name = string.Equals(schema, entity.Schema, StringComparison.OrdinalIgnoreCase)
+                       && string.Equals(table, entity.TableName, StringComparison.OrdinalIgnoreCase)
+                ? entity.Name
+                : FindGeneratedEntity(configurations, schema, table);
+            if (name is null)
+            {
+                notes.Add($"({columns}) refers to {foreignKey.ReferencedTable}, which isn't generated yet. Generate it, then " +
+                    $"regenerate {entity.Name}, so its records link to their {DynamicCRUD.Services.StringHelperService.AddSpacesToSentence(entity.PluralName).ToLowerInvariant()}.");
+                continue;
+            }
+            relations.Add(new CompositeRelation(name, string.Join(" ", foreignKey.Properties.Select(p => p.Label)), foreignKey.Properties));
+        }
+        return relations;
+    }
+
+    /// <summary>The entity's EF configuration gives it a key of several columns (HasKey(e => new { ... })).</summary>
+    static bool HasCompositeKey(string configurationsFolder, string entityName)
+    {
+        var configuration = Path.Combine(configurationsFolder, $"{entityName}Configuration.cs");
+        return File.Exists(configuration) && File.ReadAllText(configuration).Contains("builder.HasKey(e => new {", StringComparison.Ordinal);
     }
 
     static bool ControllerHas(string rootFolder, string solutionName, string plural, string text)
@@ -349,6 +393,14 @@ public static partial class CleanArchitectureGenerator
             MarkChanged(path);
         }
 
+        if (includeUi)
+        {
+            foreach (var path in UpgradeUiForKeysAndFiles(rootFolder, solutionName, entity, warnings))
+            {
+                MarkChanged(path);
+            }
+        }
+
         var secrets = new Dictionary<string, string>();
         if (isNewWebApi && !string.IsNullOrWhiteSpace(connectionString))
         {
@@ -429,11 +481,12 @@ public static partial class CleanArchitectureGenerator
         }
 
         var lookups = includeUi ? ResolveLookups(rootFolder, solutionName, entity, users, notes) : [];
+        var relations = includeUi ? ResolveRelations(rootFolder, solutionName, entity, notes) : [];
         // Roles guard the API (and the UI hides what they don't allow) once their AppRoles files exist: generated with
         // authentication, so also in solutions that had it before roles.
         var apiRoles = File.Exists(Path.Combine(rootFolder, AuthTemplates.AppRolesPath(solutionName)));
         var uiRoles = includeUi && File.Exists(Path.Combine(rootFolder, UiAuthTemplates.AppRolesPath(solutionName)));
-        foreach (var (path, content) in FeatureFiles(solutionName, entity, includeUi, lookups, users, apiRoles, uiRoles))
+        foreach (var (path, content) in FeatureFiles(solutionName, entity, includeUi, lookups, users, apiRoles, uiRoles, relations))
         {
             var fullPath = Path.Combine(rootFolder, path);
             (File.Exists(fullPath) ? overwritten : created).Add(path);
@@ -705,6 +758,43 @@ public static partial class CleanArchitectureGenerator
         if (insertAt < 0) return false;
         File.WriteAllText(solutionPath, solution.Insert(insertAt, line));
         return true;
+    }
+
+    /// <summary>
+    /// UI projects generated before composite keys and file columns: CrudApiClient gets file methods and composite-key
+    /// addresses, and RelatedListAttribute takes composite-key parents; each once. A file edited too much to patch gets a
+    /// warning, but only when this table needs the change. Returns the files it changed.
+    /// </summary>
+    static List<string> UpgradeUiForKeysAndFiles(string rootFolder, string solutionName, EntityDefinition entity, List<string> warnings)
+    {
+        var changed = new List<string>();
+        var web = UiSolutionTemplates.ProjectFolder(solutionName);
+        var patches = new[]
+        {
+            ($"{web}/ApiClients/CrudApiClient.cs", "IKeyPath", UiSolutionTemplates.OldItemUrl, UiSolutionTemplates.ItemUrlAndFileMethods,
+                entity.HasCompositeKey || entity.BinaryProperties.Any()),
+            ($"{web}/Common/RelatedListAttribute.cs", "QueryFor", UiSolutionTemplates.OldRelatedListAddresses, UiSolutionTemplates.RelatedListAddresses,
+                entity.CompositeForeignKeys.Any()),
+        };
+        foreach (var (path, marker, oldText, newText, needed) in patches)
+        {
+            var file = Path.Combine(rootFolder, path);
+            if (!File.Exists(file)) continue;
+            var text = File.ReadAllText(file).ReplaceLineEndings("\n");
+            if (text.Contains(marker, StringComparison.Ordinal)) continue;
+            var old = oldText.ReplaceLineEndings("\n");
+            if (!text.Contains(old, StringComparison.Ordinal))
+            {
+                if (needed)
+                {
+                    warnings.Add($"{path}: replace\n{old}\nwith\n{newText.ReplaceLineEndings("\n")}");
+                }
+                continue;
+            }
+            File.WriteAllText(file, text.Replace(old, newText.ReplaceLineEndings("\n"), StringComparison.Ordinal).ReplaceLineEndings());
+            changed.Add(path);
+        }
+        return changed;
     }
 
     /// <summary>

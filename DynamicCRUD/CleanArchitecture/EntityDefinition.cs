@@ -9,7 +9,34 @@ public sealed class EntityDefinition
     public required string PluralName { get; init; }
     public required string Schema { get; init; }
     public required string TableName { get; init; }
-    public required PropertyDefinition Key { get; init; }
+    /// <summary>The primary key columns, in table order: one for most tables, several for a composite key.</summary>
+    public required IReadOnlyList<PropertyDefinition> Keys { get; init; }
+
+    /// <summary>The single key column. Tables with a composite key have none: use <see cref="Keys"/>.</summary>
+    public PropertyDefinition Key => Keys.Count == 1
+        ? Keys[0]
+        : throw new InvalidOperationException($"{Name} has a composite key ({string.Join(", ", Keys.Select(k => k.Name))}).");
+
+    public bool HasCompositeKey => Keys.Count > 1;
+
+    /// <summary>The type that identifies a record in the API: the key's type, or a {Name}Key record for a composite key.</summary>
+    public string KeyTypeName => HasCompositeKey ? $"{Name}Key" : Keys[0].ClrType;
+
+    /// <summary>C# parameters for the key, e.g. "int OrderId, int LineNo".</summary>
+    public string KeyParameters => string.Join(", ", Keys.Select(k => $"{k.ClrType} {k.Name}"));
+
+    /// <summary>The key values of <paramref name="source"/>, e.g. "request.OrderId, request.LineNo".</summary>
+    public string KeyValues(string source) => string.Join(", ", Keys.Select(k => $"{source}.{k.Name}"));
+
+    /// <summary>A test that <paramref name="entity"/> has the key of <paramref name="source"/>, e.g. "e.OrderId == request.OrderId".</summary>
+    public string KeyMatch(string entity, string source) =>
+        string.Join(" && ", Keys.Select(k => $"{entity}.{k.Name} == {source}.{k.Name}"));
+
+    /// <summary>C# for the key as shown in messages: the value, or "7/2" for a composite key.</summary>
+    public string KeyDescription(string source) => HasCompositeKey
+        ? "$\"" + string.Join("/", Keys.Select(k => $"{{{source}.{k.Name}}}")) + "\""
+        : $"{source}.{Keys[0].Name}";
+
     public required IReadOnlyList<PropertyDefinition> Properties { get; init; }
 
     /// <summary>
@@ -30,10 +57,24 @@ public sealed class EntityDefinition
 
     public IEnumerable<PropertyDefinition> SearchProperties => PublicProperties.Where(p => p.Searchable && p.IsString);
     public IEnumerable<PropertyDefinition> SortProperties => PublicProperties.Where(p => p.Sortable && !p.IsKey && p.ClrType != "byte[]");
-    public IEnumerable<PropertyDefinition> ForeignKeyFilters => Properties.Where(p => p.IsForeignKey && !p.IsKey);
+    public IEnumerable<PropertyDefinition> ForeignKeyFilters => Properties.Where(p => p.IsForeignKey && (!p.IsKey || HasCompositeKey));
 
     /// <summary>What the API sends and the UI shows: every column except secrets.</summary>
     public IEnumerable<PropertyDefinition> PublicProperties => Properties.Where(p => !p.IsSensitive);
+
+    /// <summary>What the API sends for a record: <see cref="PublicProperties"/> without file contents, which have their own endpoints.</summary>
+    public IEnumerable<PropertyDefinition> DtoProperties => PublicProperties.Where(p => !p.IsBinaryContent);
+
+    /// <summary>Binary columns (not rowversion, not secret): downloaded and uploaded as files, and sent only as their size.</summary>
+    public IEnumerable<PropertyDefinition> BinaryProperties => PublicProperties.Where(p => p.IsBinaryContent);
+
+    /// <summary>Foreign keys of several columns, each with its columns in the order of the columns they refer to.</summary>
+    public IReadOnlyList<CompositeForeignKey> CompositeForeignKeys => Properties
+        .Where(p => p.CompositeForeignKey is not null && p.ReferencedTable is not null)
+        .GroupBy(p => p.CompositeForeignKey!)
+        .Select(g => new CompositeForeignKey(g.Key, g.First().ReferencedTable!,
+            g.OrderBy(p => p.CompositeForeignKeyPosition).ToList(), g.First().CompositeForeignKeyIsPrimaryKey))
+        .ToList();
 
     /// <summary>Secret columns, kept out of the API (named here so the result can say so).</summary>
     public IEnumerable<PropertyDefinition> SensitiveProperties => Properties.Where(p => p.IsSensitive);
@@ -43,7 +84,7 @@ public sealed class EntityDefinition
     /// user table: other tables' owner dropdowns default to the signed-in user's record, and their "who" columns hold its key.
     /// </summary>
     public PropertyDefinition? IdentityLinkProperty =>
-        Properties.FirstOrDefault(p => p.IsString && !p.IsKey && UserTables.IdentityLinkNames.Contains(p.Name, StringComparer.OrdinalIgnoreCase));
+        HasCompositeKey ? null : Properties.FirstOrDefault(p => p.IsString && !p.IsKey && UserTables.IdentityLinkNames.Contains(p.Name, StringComparer.OrdinalIgnoreCase));
 
     /// <summary>The column filled automatically for this role, if the table has one.</summary>
     public PropertyDefinition? AuditProperty(AuditRole role) => Properties.FirstOrDefault(p => p.Audit == role);
@@ -114,12 +155,6 @@ public sealed class EntityDefinition
             error = "The table has no primary key. Tick PK Override on the key column.";
             return null;
         }
-        if (keyColumns.Count > 1)
-        {
-            error = "Composite primary keys are not supported. Tick PK Override on a single column.";
-            return null;
-        }
-
         var properties = new List<PropertyDefinition>();
         foreach (var column in columnList)
         {
@@ -153,6 +188,9 @@ public sealed class EntityDefinition
                 Sortable = column.Sort,
                 IsForeignKey = column.ForeignKey,
                 ReferencedTable = column.ForeignKey ? column.ReferencedTable : null,
+                CompositeForeignKey = column.ForeignKey ? column.CompositeForeignKey : null,
+                CompositeForeignKeyIsPrimaryKey = column.ForeignKey && column.CompositeForeignKeyIsPrimaryKey,
+                CompositeForeignKeyPosition = column.CompositeForeignKeyPosition,
                 IsSensitive = SensitiveColumns.Is(propertyName),
             });
         }
@@ -166,10 +204,10 @@ public sealed class EntityDefinition
                 : p)
             .ToList();
 
-        var key = properties.Single(p => p.IsKey);
-        if (!SqlTypeMapper.IsSupportedKeyType(key.ClrType))
+        var keys = properties.Where(p => p.IsKey).ToList();
+        if (keys.FirstOrDefault(k => !SqlTypeMapper.IsSupportedKeyType(k.ClrType)) is { } unsupported)
         {
-            error = $"Primary key '{key.Name}' is {key.SqlType}. Supported key types are int, bigint, smallint, uniqueidentifier and character types.";
+            error = $"Primary key column '{unsupported.Name}' is {unsupported.SqlType}. Supported key types are int, bigint, smallint, uniqueidentifier and character types.";
             return null;
         }
 
@@ -183,7 +221,7 @@ public sealed class EntityDefinition
             PluralName = pluralName,
             Schema = schema,
             TableName = tableName,
-            Key = key,
+            Keys = keys,
             Properties = properties,
             UsesLocalTime = TimeDefaultsAreLocal(columnList),
         };
@@ -223,6 +261,15 @@ public sealed class PropertyDefinition
     /// <summary>For a foreign key read from the database: the table it refers to, as "schema.table".</summary>
     public string? ReferencedTable { get; init; }
 
+    /// <summary>For a column in a foreign key of several columns: the constraint's name (see <see cref="CompositeForeignKey"/>).</summary>
+    public string? CompositeForeignKey { get; init; }
+
+    /// <summary>That foreign key refers to the whole primary key of <see cref="ReferencedTable"/>.</summary>
+    public bool CompositeForeignKeyIsPrimaryKey { get; init; }
+
+    /// <summary>Where the column this one refers to comes among that foreign key's referenced columns, in table order.</summary>
+    public int CompositeForeignKeyPosition { get; init; }
+
     /// <summary>Set for audit and soft-delete columns, which the API fills itself.</summary>
     public AuditRole Audit { get; init; }
 
@@ -232,7 +279,14 @@ public sealed class PropertyDefinition
     public bool IsString => ClrType == "string";
     public bool IsReferenceType => ClrType is "string" or "byte[]";
     public bool IsRowVersion => SqlType is "timestamp" or "rowversion";
-    public bool IsWritable => !IsDatabaseGenerated && !IsReadOnly && !IsRowVersion && Audit == AuditRole.None && !IsSensitive;
+
+    /// <summary>File-like content (binary or image, not rowversion): it has its own download and upload endpoints.</summary>
+    public bool IsBinaryContent => ClrType == "byte[]" && !IsRowVersion;
+
+    /// <summary>The DTO property that holds a binary column's size in bytes, e.g. PhotoSize.</summary>
+    public string SizeName => Name + "Size";
+
+    public bool IsWritable => !IsDatabaseGenerated && !IsReadOnly && !IsRowVersion && Audit == AuditRole.None && !IsSensitive && !IsBinaryContent;
     public bool IsAuditUser => Audit is AuditRole.CreatedBy or AuditRole.ChangedBy or AuditRole.DeletedBy;
     public bool IsDeletionColumn => Audit is AuditRole.IsDeleted or AuditRole.DeletedOn or AuditRole.DeletedBy;
 
@@ -241,7 +295,9 @@ public sealed class PropertyDefinition
         Name = Name, Label = Label, ColumnName = ColumnName, SqlType = SqlType, ClrType = ClrType, IsNullable = IsNullable,
         MaxLength = MaxLength, Precision = Precision, Scale = Scale, IsKey = IsKey, IsDatabaseGenerated = IsDatabaseGenerated,
         IsReadOnly = IsReadOnly, Searchable = Searchable, Sortable = Sortable, IsForeignKey = IsForeignKey,
-        ReferencedTable = ReferencedTable, IsSensitive = IsSensitive, Audit = role,
+        ReferencedTable = ReferencedTable, CompositeForeignKey = CompositeForeignKey,
+        CompositeForeignKeyIsPrimaryKey = CompositeForeignKeyIsPrimaryKey,
+        CompositeForeignKeyPosition = CompositeForeignKeyPosition, IsSensitive = IsSensitive, Audit = role,
     };
 
     /// <summary>Type as written on a property, e.g. "int?" or "string".</summary>
@@ -325,3 +381,14 @@ public static class UserTables
         || name.StartsWith("AssignedTo", StringComparison.OrdinalIgnoreCase)
         || name.StartsWith("SalesRep", StringComparison.OrdinalIgnoreCase);
 }
+
+/// <summary>
+/// A foreign key of several columns, e.g. (OrderId, LineNo) → dbo.OrderLine. Its columns are list filters, and when it
+/// refers to the whole primary key the referenced record's dialog links to the matching records.
+/// </summary>
+/// <param name="Name">The constraint's name.</param>
+/// <param name="ReferencedTable">"schema.table" it refers to.</param>
+/// <param name="Properties">Its columns, in the order of the columns they refer to (so of the referenced table's key).</param>
+/// <param name="ReferencesPrimaryKey">It refers to the referenced table's whole primary key.</param>
+public sealed record CompositeForeignKey(
+    string Name, string ReferencedTable, IReadOnlyList<PropertyDefinition> Properties, bool ReferencesPrimaryKey);

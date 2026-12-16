@@ -41,3 +41,12 @@ public sealed record UserTable(string EntityName, string PluralName, string KeyN
         $"    ? await context.Set<{EntityName}>().Where(u => u.{LinkProperty} == identityId).Select(u => ({KeyType}?)u.{KeyName}).FirstOrDefaultAsync(cancellationToken)\n" +
         $"    : null;";
 }
+
+/// <summary>
+/// A foreign key of several columns whose table (with a composite key) is generated: that table's records link to this
+/// table's matching records (a related list).
+/// </summary>
+/// <param name="EntityName">The entity it refers to, e.g. OrderLine.</param>
+/// <param name="Label">Shown after the list's title when one table refers to the same entity more than once.</param>
+/// <param name="Properties">Its columns, in the order of the referenced entity's key.</param>
+public sealed record CompositeRelation(string EntityName, string Label, IReadOnlyList<PropertyDefinition> Properties);

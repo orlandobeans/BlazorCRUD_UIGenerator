@@ -71,14 +71,28 @@ public sealed class CleanArchitectureGeneratorTests : IDisposable
     }
 
     [Fact]
-    public void FromColumns_WithCompositeKey_ReturnsError()
+    public void FromColumns_WithCompositeKey_KeepsEveryKeyColumn()
     {
-        var columns = new List<ClientDatabaseColumn> { Column("A", "int", key: true), Column("B", "int", key: true) };
+        var columns = new List<ClientDatabaseColumn> { Column("A", "int", key: true), Column("B", "nvarchar", 10, key: true), Column("C", "int") };
+
+        var entity = EntityDefinition.FromColumns(columns, "Link", "Links", "dbo.Link", "dbo", out var error);
+
+        Assert.Null(error);
+        Assert.True(entity!.HasCompositeKey);
+        Assert.Equal(["A", "B"], entity.Keys.Select(k => k.Name));
+        Assert.Equal("LinkKey", entity.KeyTypeName);
+        Assert.Throws<InvalidOperationException>(() => entity.Key);
+    }
+
+    [Fact]
+    public void FromColumns_CompositeKeyWithUnsupportedColumn_ReturnsError()
+    {
+        var columns = new List<ClientDatabaseColumn> { Column("A", "int", key: true), Column("B", "datetime2", 8, key: true) };
 
         var entity = EntityDefinition.FromColumns(columns, "Link", "Links", "dbo.Link", "dbo", out var error);
 
         Assert.Null(entity);
-        Assert.Contains("Composite", error);
+        Assert.Contains("'B'", error);
     }
 
     [Fact]
@@ -707,6 +721,178 @@ public sealed class CleanArchitectureGeneratorTests : IDisposable
         var tests = Read("tests/Crm.Application.Tests/Features/Accounts/AccountFeatureTests.cs");
         Assert.Contains("public async Task Delete_removes_the_record()", tests);
         Assert.DoesNotContain("ConflictException>", tests);
+    }
+
+    private static ClientDatabaseColumn PartOf(ClientDatabaseColumn column, string table, string foreignKey, int position)
+    {
+        References(column, table);
+        column.CompositeForeignKey = foreignKey;
+        column.CompositeForeignKeyIsPrimaryKey = true;
+        column.CompositeForeignKeyPosition = position;
+        return column;
+    }
+
+    private static EntityDefinition Order() => Entity("Order", "Orders", "dbo.Order",
+    [
+        Column("Id", "int", required: true, key: true, identity: true),
+        Column("Number", "nvarchar", 20, required: true, filter: true),
+        Column("Attachment", "varbinary", int.MaxValue),
+        Column("Stamp", "varbinary", 8, required: true),
+    ]);
+
+    private static EntityDefinition OrderLine() => Entity("OrderLine", "OrderLines", "dbo.OrderLine",
+    [
+        References(Column("OrderId", "int", required: true, key: true), "dbo.Order"),
+        Column("LineNo", "int", required: true, key: true),
+        Column("Product", "nvarchar", 100, required: true, filter: true),
+        Column("ChangedOn", "datetime2", 8, required: true),
+        Column("Photo", "varbinary", int.MaxValue),
+    ]);
+
+    private static EntityDefinition LineComment() => Entity("LineComment", "LineComments", "dbo.LineComment",
+    [
+        Column("Id", "int", required: true, key: true, identity: true),
+        PartOf(Column("LineNo", "int", required: true), "dbo.OrderLine", "FK_LineComment_OrderLine", 1),
+        PartOf(Column("OrderId", "int", required: true), "dbo.OrderLine", "FK_LineComment_OrderLine", 0),
+        Column("Text", "nvarchar", 200, required: true, filter: true),
+    ]);
+
+    [Fact]
+    public void Generate_CompositeKey_AddressesRecordsByEveryKeyColumn()
+    {
+        var result = CleanArchitectureGenerator.Generate("Crm", _root, "CrmDbContext", OrderLine(), null);
+
+        Assert.Contains("builder.HasKey(e => new { e.OrderId, e.LineNo });",
+            Read("src/Crm.Infrastructure/Persistence/Configurations/OrderLineConfiguration.cs"));
+        Assert.Contains("public sealed record OrderLineKey(int OrderId, int LineNo);",
+            Read("src/Crm.Application/Features/OrderLines/OrderLineKey.cs"));
+        Assert.DoesNotContain("src/Crm.Application/Features/OrderLines/Queries/GetOrderLinesLookupQuery.cs", result.Created);
+
+        var byId = Read("src/Crm.Application/Features/OrderLines/Queries/GetOrderLineByIdQuery.cs");
+        Assert.Contains("public sealed record GetOrderLineByIdQuery(int OrderId, int LineNo) : IRequest<OrderLineDto>;", byId);
+        Assert.Contains(".Where(e => e.OrderId == request.OrderId && e.LineNo == request.LineNo)", byId);
+        Assert.Contains("new NotFoundException(nameof(OrderLine), $\"{request.OrderId}/{request.LineNo}\")", byId);
+        Assert.Contains("return new OrderLineKey(entity.OrderId, entity.LineNo);",
+            Read("src/Crm.Application/Features/OrderLines/Commands/CreateOrderLineCommand.cs"));
+        Assert.Contains("FindAsync([request.OrderId, request.LineNo], cancellationToken)",
+            Read("src/Crm.Application/Features/OrderLines/Commands/UpdateOrderLineCommand.cs"));
+        Assert.Contains("public sealed record DeleteOrderLineCommand(int OrderId, int LineNo) : IRequest;",
+            Read("src/Crm.Application/Features/OrderLines/Commands/DeleteOrderLineCommand.cs"));
+        var list = Read("src/Crm.Application/Features/OrderLines/Queries/GetOrderLinesQuery.cs");
+        Assert.Contains("_ => request.Descending ? query.OrderByDescending(e => e.OrderId).ThenByDescending(e => e.LineNo) : query.OrderBy(e => e.OrderId).ThenBy(e => e.LineNo),", list);
+        Assert.Contains("public int? OrderId { get; set; }", list); // a key column that is a foreign key still filters
+
+        var controller = Read("src/Crm.WebApi/Controllers/OrderLinesController.cs");
+        Assert.Contains("[HttpGet(\"{orderId:int}/{lineNo:int}\")]", controller);
+        Assert.Contains("return CreatedAtAction(nameof(GetById), new { orderId = key.OrderId, lineNo = key.LineNo }, key);", controller);
+        Assert.Contains("if (orderId != command.OrderId || lineNo != command.LineNo)", controller);
+        Assert.DoesNotContain("lookup", controller);
+
+        var tests = Read("tests/Crm.Application.Tests/Features/OrderLines/OrderLineFeatureTests.cs");
+        Assert.Contains("Assert.Equal(id, new OrderLineKey(item.OrderId, item.LineNo));", tests);
+        Assert.Contains("new GetOrderLineByIdQuery(-1, -1)", tests);
+    }
+
+    [Fact]
+    public void Generate_CompositeKeyWithUi_UsesAKeyRecordAndDropdownsForKeyForeignKeys()
+    {
+        GenerateWithUi(Order());
+        var result = GenerateWithUi(OrderLine());
+
+        Assert.Contains("public sealed record OrderLineKey(int OrderId, int LineNo) : IKeyPath",
+            Read("src/Crm.WebUI/Models/OrderLineModel.cs"));
+        Assert.Contains("CrudApiClient<OrderLineModel, OrderLineKey>", Read("src/Crm.WebUI/ApiClients/OrderLineApiClient.cs"));
+        var index = Read("src/Crm.WebUI/Pages/OrderLines/Index.razor");
+        Assert.Contains("await Api.DeleteAsync(OrderLineKey.Of(item));", index);
+        Assert.Contains("@attribute [RelatedList(\"Order\", \"Order Lines\", \"orderlines\", \"orderId\")]", index);
+        var dialog = Read("src/Crm.WebUI/Pages/OrderLines/OrderLineDialog.razor");
+        Assert.Contains("[Parameter] public OrderLineKey? Id { get; set; }", dialog);
+        Assert.Contains("SearchLookupAsync<int>(\"api/orders\"", dialog);
+        Assert.Contains("<RelatedRecords Entity=\"OrderLine\" Key=\"@(Id!.ToPath())\"", dialog);
+        Assert.Contains("IKeyPath", Read("src/Crm.WebUI/ApiClients/CrudApiClient.cs"));
+        Assert.Empty(result.Warnings);
+    }
+
+    [Fact]
+    public void Generate_BinaryColumns_AreFilesWithTheirOwnEndpoints()
+    {
+        var result = GenerateWithUi(Order());
+
+        var dto = Read("src/Crm.Application/Features/Orders/OrderDto.cs");
+        Assert.DoesNotContain("byte[]", dto);
+        Assert.Contains("public int? AttachmentSize { get; init; }", dto);
+        Assert.Contains("AttachmentSize = entity.Attachment != null && entity.Attachment.Length > 0 ? entity.Attachment.Length : null,",
+            Read("src/Crm.Application/Features/Orders/OrderMappings.cs"));
+        Assert.DoesNotContain("Attachment", Read("src/Crm.Application/Features/Orders/Commands/CreateOrderCommand.cs"));
+        Assert.DoesNotContain("Stamp", Read("src/Crm.Application/Features/Orders/Commands/UpdateOrderCommand.cs"));
+
+        var set = Read("src/Crm.Application/Features/Orders/Commands/SetOrderStampCommand.cs");
+        Assert.Contains("public sealed record SetOrderStampCommand(int Id, byte[]? Content) : IRequest;", set);
+        Assert.Contains("RuleFor(x => x.Content).NotNull()", set);
+        Assert.Contains("RuleFor(x => x.Content!.Length).LessThanOrEqualTo(8)", set);
+        Assert.Contains("entity.Stamp = request.Content!;", set);
+        Assert.Contains("return found.Attachment is { Length: > 0 } content ? content : null;",
+            Read("src/Crm.Application/Features/Orders/Queries/GetOrderAttachmentQuery.cs"));
+
+        var controller = Read("src/Crm.WebApi/Controllers/OrdersController.cs");
+        Assert.Contains("[HttpGet(\"{id:int}/attachment\")]", controller);
+        Assert.Contains("[HttpPut(\"{id:int}/stamp\")]", controller);
+        Assert.Contains("public async Task<IActionResult> ClearAttachment(int id, CancellationToken cancellationToken)", controller);
+        Assert.DoesNotContain("ClearStamp", controller); // it can't be empty
+        Assert.Contains("src/Crm.WebApi/Infrastructure/FileContent.cs", result.Created);
+
+        var dialog = Read("src/Crm.WebUI/Pages/Orders/OrderDialog.razor");
+        Assert.Contains("<FileField Label=\"Attachment\" Size=\"@_model.AttachmentSize\" Disabled=\"IsNew\"", dialog);
+        Assert.Contains("<FileField Label=\"Stamp\" Size=\"@_model.StampSize\" MaxSize=\"8\" Disabled=\"IsNew\"", dialog);
+        Assert.Contains("Clear=\"@(() => ClearFileAsync(\"attachment\"))\"", dialog);
+        Assert.Contains("src/Crm.WebUI/Shared/Components/FileField.razor", result.Created);
+        Assert.Contains("src/Crm.WebUI/wwwroot/js/files.js", result.Created);
+
+        var tests = Read("tests/Crm.Application.Tests/Features/Orders/OrderFeatureTests.cs");
+        Assert.Contains("Stamp_larger_than_the_column_is_invalid", tests);
+        Assert.Contains("Attachment_can_be_cleared", tests);
+    }
+
+    [Fact]
+    public void Generate_CompositeForeignKey_LinksFromTheReferencedRecord()
+    {
+        GenerateWithUi(Order());
+        var before = GenerateWithUi(LineComment()); // OrderLine isn't generated yet
+        GenerateWithUi(OrderLine());
+        var after = GenerateWithUi(LineComment());
+
+        Assert.Contains(before.Notes!, n => n.Contains("(OrderId, LineNo) refers to dbo.OrderLine, which isn't generated yet"));
+        var index = Read("src/Crm.WebUI/Pages/LineComments/Index.razor");
+        Assert.Contains("@attribute [RelatedList(\"OrderLine\", \"Line Comments\", \"linecomments\", \"orderId,lineNo\")]", index);
+        Assert.DoesNotContain("MudAutocomplete", Read("src/Crm.WebUI/Pages/LineComments/LineCommentDialog.razor"));
+        Assert.DoesNotContain(after.Notes!, n => n.Contains("dropdown"));
+        Assert.Contains("QueryFor", Read("src/Crm.WebUI/Common/RelatedListAttribute.cs"));
+    }
+
+    [Fact]
+    public void Generate_UiFromBeforeCompositeKeys_IsPatchedOnce()
+    {
+        GenerateWithUi();
+        // As generated before: single-key addresses only.
+        var clientPath = Path.Combine(_root, "src/Crm.WebUI/ApiClients/CrudApiClient.cs");
+        File.WriteAllText(clientPath, File.ReadAllText(clientPath).ReplaceLineEndings("\n")
+            .Replace(UiSolutionTemplates.ItemUrlAndFileMethods.ReplaceLineEndings("\n"), UiSolutionTemplates.OldItemUrl));
+        var relatedPath = Path.Combine(_root, "src/Crm.WebUI/Common/RelatedListAttribute.cs");
+        File.WriteAllText(relatedPath, File.ReadAllText(relatedPath).ReplaceLineEndings("\n")
+            .Replace(UiSolutionTemplates.RelatedListAddresses.ReplaceLineEndings("\n"), UiSolutionTemplates.OldRelatedListAddresses.ReplaceLineEndings("\n")));
+        Assert.DoesNotContain("IKeyPath", File.ReadAllText(clientPath));
+        Assert.DoesNotContain("QueryFor", File.ReadAllText(relatedPath));
+
+        var first = GenerateWithUi(OrderLine());
+        var second = GenerateWithUi(OrderLine());
+
+        Assert.Contains("src/Crm.WebUI/ApiClients/CrudApiClient.cs", first.Overwritten);
+        Assert.Contains("src/Crm.WebUI/Common/RelatedListAttribute.cs", first.Overwritten);
+        Assert.DoesNotContain("src/Crm.WebUI/ApiClients/CrudApiClient.cs", second.Overwritten);
+        Assert.Equal(1, Count(File.ReadAllText(clientPath), "string ItemUrl(TKey id)"));
+        Assert.Contains("id is IKeyPath path", File.ReadAllText(clientPath));
+        Assert.Contains("string QueryFor(string key)", File.ReadAllText(relatedPath));
+        Assert.Empty(first.Warnings);
     }
 
     [Fact]

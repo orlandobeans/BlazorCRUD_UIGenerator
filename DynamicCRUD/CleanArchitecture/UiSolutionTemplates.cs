@@ -37,6 +37,9 @@ public static class UiSolutionTemplates
         yield return ($"{web}/ApiClients/PagedResult.cs", PagedResult(n));
         yield return ($"{web}/ApiClients/ApiAddress.cs", ApiAddress(n));
         yield return ($"{web}/ApiClients/Lookup.cs", Lookup(n));
+        yield return ($"{web}/ApiClients/KeyPath.cs", KeyPath(n));
+        yield return ($"{web}/Shared/Components/FileField.razor", FileField());
+        yield return ($"{web}/wwwroot/js/files.js", FilesScript());
 
         yield return ($"{web}/Pages/Layout/MainLayout.razor", MainLayout());
         yield return ($"{web}/Pages/Home.razor", Home(n));
@@ -293,6 +296,225 @@ public static class UiSolutionTemplates
 
         """;
 
+    /// <summary>CrudApiClient's item address as first generated: it took a single key only.</summary>
+    public const string OldItemUrl = "    string ItemUrl(TKey id) => $\"{resource}/{Uri.EscapeDataString(id.ToString()!)}\";";
+
+    /// <summary>
+    /// What replaces <see cref="OldItemUrl"/> in CrudApiClient (as generated, indented for the class body): file methods
+    /// for binary columns, and addresses for composite keys.
+    /// </summary>
+    public const string ItemUrlAndFileMethods = """
+    /// <summary>Downloads a binary column (the API's .../{column} endpoints); null when it is empty.</summary>
+    public async Task<FileDownload?> DownloadAsync(TKey id, string column, CancellationToken cancellationToken = default)
+    {
+        using var response = await SendAsync(() => http.GetAsync($"{ItemUrl(id)}/{column}", cancellationToken), cancellationToken);
+        if (response.StatusCode == System.Net.HttpStatusCode.NoContent)
+        {
+            return null;
+        }
+        var headers = response.Content.Headers;
+        var name = headers.ContentDisposition?.FileNameStar ?? headers.ContentDisposition?.FileName?.Trim('"') ?? column;
+        return new FileDownload(await response.Content.ReadAsByteArrayAsync(cancellationToken), name,
+            headers.ContentType?.MediaType ?? "application/octet-stream");
+    }
+
+    /// <summary>Uploads a file into a binary column.</summary>
+    public async Task UploadAsync(TKey id, string column, Stream content, string fileName, CancellationToken cancellationToken = default)
+    {
+        using var form = new MultipartFormDataContent();
+        form.Add(new StreamContent(content), "file", fileName);
+        using var response = await SendAsync(() => http.PutAsync($"{ItemUrl(id)}/{column}", form, cancellationToken), cancellationToken);
+    }
+
+    /// <summary>Empties a binary column.</summary>
+    public async Task ClearFileAsync(TKey id, string column, CancellationToken cancellationToken = default)
+    {
+        using var response = await SendAsync(() => http.DeleteAsync($"{ItemUrl(id)}/{column}", cancellationToken), cancellationToken);
+    }
+
+    // A composite key (IKeyPath) is several path segments, e.g. orderlines/7/2.
+    string ItemUrl(TKey id) => $"{resource}/{(id is IKeyPath path ? path.ToPath() : Uri.EscapeDataString(id.ToString()!))}";
+""";
+
+    /// <summary>RelatedListAttribute's addresses as first generated: one query-string parameter only.</summary>
+    public const string OldRelatedListAddresses = """
+    /// <summary>The list page filtered to one parent record.</summary>
+    public string PageFor(string key) => $"{Href}?{Parameter}={Uri.EscapeDataString(key)}";
+
+    /// <summary>The API request that counts the related records (one item per page; the total is all that's used).</summary>
+    public string CountRequestFor(string key) => $"api/{Href}?pageSize=1&{Parameter}={Uri.EscapeDataString(key)}";
+""";
+
+    /// <summary>What replaces <see cref="OldRelatedListAddresses"/>: parents with a composite key too.</summary>
+    public const string RelatedListAddresses = """
+    /// <summary>The list page filtered to one parent record.</summary>
+    public string PageFor(string key) => $"{Href}?{QueryFor(key)}";
+
+    /// <summary>The API request that counts the related records (one item per page; the total is all that's used).</summary>
+    public string CountRequestFor(string key) => $"api/{Href}?pageSize=1&{QueryFor(key)}";
+
+    /// <summary>
+    /// The filter for one parent record. A parent with a composite key has several parameters (comma-separated, in
+    /// key order) and passes its key as its path, e.g. "7/2" (see ApiClients/KeyPath.cs), whose parts are already escaped.
+    /// </summary>
+    string QueryFor(string key)
+    {
+        var names = Parameter.Split(',');
+        var values = names.Length == 1 ? [Uri.EscapeDataString(key)] : key.Split('/');
+        return string.Join("&", names.Zip(values, (name, value) => $"{name}={value}"));
+    }
+""";
+
+    static string KeyPath(string n) => $$"""
+        namespace {{n}}.WebUI.ApiClients;
+
+        /// <summary>A composite key: its values as URL path segments, e.g. "7/2" for api/orderlines/7/2.</summary>
+        public interface IKeyPath
+        {
+            string ToPath();
+        }
+
+        /// <summary>A downloaded binary column.</summary>
+        public sealed record FileDownload(byte[] Content, string FileName, string ContentType);
+
+        """;
+
+    static string FilesScript() => """
+        // Saves bytes from .NET as a download (Shared/Components/FileField.razor imports this module).
+        export function saveFile(fileName, contentType, bytes) {
+          const url = URL.createObjectURL(new Blob([bytes], { type: contentType }));
+          const link = document.createElement("a");
+          link.href = url;
+          link.download = fileName;
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 10000);
+        }
+
+        """;
+
+    static string FileField() => """
+        @* A binary column in a dialog: its size, and Download, Upload or Replace, and Clear when it may be empty. *@
+        @inject IJSRuntime JS
+        @inject ISnackbar Snackbar
+
+        <MudItem xs="12" sm="6">
+            <MudText Typo="Typo.caption" Class="d-block">@Label</MudText>
+            <div class="d-flex align-center gap-2 flex-wrap">
+                <MudText Typo="Typo.body2">@(Size is > 0 ? FormatSize(Size.Value) : "Empty")</MudText>
+                @if (Disabled)
+                {
+                    <MudText Typo="Typo.caption">@DisabledText</MudText>
+                }
+                else
+                {
+                    @if (Size is > 0)
+                    {
+                        <MudButton Size="MudBlazor.Size.Small" StartIcon="@Icons.Material.Filled.Download" Disabled="_busy" OnClick="DownloadAsync">Download</MudButton>
+                    }
+                    <MudFileUpload T="IBrowserFile" FilesChanged="UploadAsync" Disabled="_busy">
+                        <ActivatorContent>
+                            <MudButton Size="MudBlazor.Size.Small" StartIcon="@Icons.Material.Filled.Upload" Disabled="_busy">@(Size is > 0 ? "Replace" : "Upload")</MudButton>
+                        </ActivatorContent>
+                    </MudFileUpload>
+                    @if (Clear is not null && Size is > 0)
+                    {
+                        <MudButton Size="MudBlazor.Size.Small" Color="Color.Error" StartIcon="@Icons.Material.Filled.Clear" Disabled="_busy" OnClick="ClearAsync">Clear</MudButton>
+                    }
+                }
+                @if (_busy)
+                {
+                    <MudProgressCircular Size="MudBlazor.Size.Small" Indeterminate="true" />
+                }
+            </div>
+        </MudItem>
+
+        @code {
+            [Parameter, EditorRequired] public string Label { get; set; } = "";
+
+            /// <summary>Size in bytes; null when empty.</summary>
+            [Parameter] public int? Size { get; set; }
+
+            /// <summary>Largest file accepted, in bytes.</summary>
+            [Parameter] public long MaxSize { get; set; } = 25 * 1024 * 1024;
+
+            /// <summary>No buttons, e.g. while the record isn't saved yet.</summary>
+            [Parameter] public bool Disabled { get; set; }
+
+            [Parameter] public string DisabledText { get; set; } = "Save first, then add the file.";
+
+            [Parameter, EditorRequired] public Func<Task<FileDownload?>> Download { get; set; } = null!;
+
+            /// <summary>Uploads the content with the file's name.</summary>
+            [Parameter, EditorRequired] public Func<Stream, string, Task> Upload { get; set; } = null!;
+
+            /// <summary>Empties the column; null when it can't be empty.</summary>
+            [Parameter] public Func<Task>? Clear { get; set; }
+
+            bool _busy;
+
+            async Task DownloadAsync() => await RunAsync(async () =>
+            {
+                if (await Download() is { } file)
+                {
+                    await using var module = await JS.InvokeAsync<IJSObjectReference>("import", "./js/files.js");
+                    await module.InvokeVoidAsync("saveFile", file.FileName, file.ContentType, file.Content);
+                }
+            });
+
+            async Task UploadAsync(IBrowserFile? file)
+            {
+                if (file is null)
+                {
+                    return;
+                }
+                if (file.Size > MaxSize)
+                {
+                    Snackbar.Add($"{file.Name} is {FormatSize(file.Size)}; {Label} takes at most {FormatSize(MaxSize)}.", Severity.Warning);
+                    return;
+                }
+                await RunAsync(async () =>
+                {
+                    await using var stream = file.OpenReadStream(MaxSize);
+                    await Upload(stream, file.Name);
+                    Snackbar.Add($"{Label}: {file.Name} uploaded.", Severity.Success);
+                });
+            }
+
+            async Task ClearAsync() => await RunAsync(async () =>
+            {
+                await Clear!();
+                Snackbar.Add($"{Label} cleared.", Severity.Success);
+            });
+
+            async Task RunAsync(Func<Task> action)
+            {
+                _busy = true;
+                try
+                {
+                    await action();
+                }
+                catch (ApiException exception)
+                {
+                    Snackbar.Add(exception.Summary, Severity.Error);
+                }
+                finally
+                {
+                    _busy = false;
+                }
+            }
+
+            static string FormatSize(long bytes) => bytes switch
+            {
+                < 1024 => $"{bytes} bytes",
+                < 1024 * 1024 => $"{bytes / 1024.0:0.#} KB",
+                _ => $"{bytes / (1024.0 * 1024):0.#} MB",
+            };
+        }
+
+        """;
+
     static string RelatedListAttribute(string n) => $$"""
         using System.Reflection;
 
@@ -306,7 +528,10 @@ public static class UiSolutionTemplates
         /// <param name="parentEntity">The entity the foreign key refers to, e.g. "Account".</param>
         /// <param name="title">Link text, e.g. "Contacts".</param>
         /// <param name="href">This page's address, e.g. "contacts"; its API is at api/{href}.</param>
-        /// <param name="parameter">The query-string filter that takes the parent's key, e.g. "accountId".</param>
+        /// <param name="parameter">
+        /// The query-string filter that takes the parent's key, e.g. "accountId"; for a parent with a composite key, one per
+        /// key column in key order, comma-separated, e.g. "orderId,lineNo".
+        /// </param>
         [AttributeUsage(AttributeTargets.Class, AllowMultiple = true)]
         public sealed class RelatedListAttribute(string parentEntity, string title, string href, string parameter) : Attribute
         {
@@ -315,11 +540,7 @@ public static class UiSolutionTemplates
             public string Href { get; } = href;
             public string Parameter { get; } = parameter;
 
-            /// <summary>The list page filtered to one parent record.</summary>
-            public string PageFor(string key) => $"{Href}?{Parameter}={Uri.EscapeDataString(key)}";
-
-            /// <summary>The API request that counts the related records (one item per page; the total is all that's used).</summary>
-            public string CountRequestFor(string key) => $"api/{Href}?pageSize=1&{Parameter}={Uri.EscapeDataString(key)}";
+            {{RelatedListAddresses.TrimStart()}}
         }
 
         public static class RelatedLists
@@ -566,7 +787,7 @@ public static class UiSolutionTemplates
                 using var response = await SendAsync(() => http.DeleteAsync(ItemUrl(id), cancellationToken), cancellationToken);
             }
 
-            string ItemUrl(TKey id) => $"{resource}/{Uri.EscapeDataString(id.ToString()!)}";
+            {{ItemUrlAndFileMethods.TrimStart()}}
 
             static async Task<HttpResponseMessage> SendAsync(Func<Task<HttpResponseMessage>> send, CancellationToken cancellationToken)
             {

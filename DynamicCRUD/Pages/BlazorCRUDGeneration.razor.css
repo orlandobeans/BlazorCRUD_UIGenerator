@@ -1,6 +1,49 @@
-﻿input[type="checkbox"] {
+﻿/* The column grid and the Blazored/Radzen options use bare, enlarged checkboxes. */
+input[type="checkbox"]:not(.form-check-input) {
     transform: scale(2, 2);
     margin-top: 10px;
     margin-right: 4px;
     margin-left: 4px;
+}
+
+/* Bootstrap form-check rows (Clean Architecture options, several tables): a larger box that keeps its label clear. */
+.form-check {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding-left: 0;
+    margin-bottom: 0.25rem;
+}
+
+.form-check-input {
+    float: none;
+    flex: none;
+    width: 1.25em;
+    height: 1.25em;
+    margin: 0;
+}
+
+.form-check-label {
+    font-weight: normal;
+}
+
+.form-check-inline {
+    display: inline-flex;
+    margin-right: 1.5rem;
+}
+
+.batch-tables {
+    max-height: 220px;
+    overflow-y: auto;
+    columns: 4;
+    column-gap: 1.5rem;
+}
+
+.batch-tables .form-check {
+    break-inside: avoid;
+}
+
+.hint {
+    font-weight: normal;
+    color: var(--bs-secondary-color, #6c757d);
 }

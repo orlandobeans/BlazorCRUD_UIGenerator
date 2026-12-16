@@ -77,14 +77,18 @@ namespace DynamicCRUD.Services
                 }
                 sqlDR.Close();
 
-                // Single-column foreign keys: tick ForeignKey and remember the table each one refers to.
+                // Foreign keys: tick ForeignKey and remember the table each one refers to. A column in both a single-column
+                // and a multi-column foreign key keeps the single-column one, which gets a dropdown.
                 var references = GetForeignKeyReferences(sqlCon, tableName, schemaName);
                 foreach (var column in columns)
                 {
-                    if (column.OriginalColumnName is { } name && references.TryGetValue(name, out var referencedTable))
+                    if (column.OriginalColumnName is { } name && references.TryGetValue(name, out var reference))
                     {
                         column.ForeignKey = true;
-                        column.ReferencedTable = referencedTable;
+                        column.ReferencedTable = reference.Table;
+                        column.CompositeForeignKey = reference.CompositeName;
+                        column.CompositeForeignKeyIsPrimaryKey = reference.ToPrimaryKey;
+                        column.CompositeForeignKeyPosition = reference.Position;
                     }
                 }
 
@@ -104,27 +108,48 @@ namespace DynamicCRUD.Services
             return columns; //.OrderBy(o => o.ColumnName).ToList();
         }
         /// <summary>
-        /// Column name → "schema.table" it refers to, for this table's foreign keys that have a single column.
-        /// <paramref name="tableName"/> is the bracketed name from IncludeSquareBrackets.
+        /// Column name → the foreign key it belongs to: the "schema.table" it refers to and, for a key of several columns,
+        /// the constraint's name and whether it refers to that table's whole primary key. Single-column keys come first, so
+        /// they win for a column in both kinds. <paramref name="tableName"/> is the bracketed name from IncludeSquareBrackets.
         /// </summary>
-        static Dictionary<string, string> GetForeignKeyReferences(SqlConnection connection, string tableName, string schemaName)
+        static Dictionary<string, (string Table, string? CompositeName, bool ToPrimaryKey, int Position)> GetForeignKeyReferences(
+            SqlConnection connection, string tableName, string schemaName)
         {
-            var references = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var references = new Dictionary<string, (string, string?, bool, int)>(StringComparer.OrdinalIgnoreCase);
             using var command = connection.CreateCommand();
             command.CommandText = """
-                SELECT pc.name, OBJECT_SCHEMA_NAME(fk.referenced_object_id), OBJECT_NAME(fk.referenced_object_id)
+                SELECT pc.name, OBJECT_SCHEMA_NAME(fk.referenced_object_id), OBJECT_NAME(fk.referenced_object_id), fk.name,
+                       k.ColumnCount,
+                       CASE WHEN k.ColumnCount = (SELECT COUNT(*) FROM sys.indexes i
+                                                  JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+                                                  WHERE i.object_id = fk.referenced_object_id AND i.is_primary_key = 1)
+                             AND k.ColumnCount = (SELECT COUNT(*) FROM sys.foreign_key_columns x
+                                                  JOIN sys.indexes i ON i.object_id = x.referenced_object_id AND i.is_primary_key = 1
+                                                  JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+                                                       AND ic.column_id = x.referenced_column_id
+                                                  WHERE x.constraint_object_id = fk.object_id)
+                            THEN 1 ELSE 0 END,
+                       -- Where the referenced column comes among this key's referenced columns, in table order.
+                       (SELECT COUNT(*) FROM sys.foreign_key_columns y
+                        WHERE y.constraint_object_id = fk.object_id AND y.referenced_column_id < fkc.referenced_column_id)
                 FROM sys.foreign_keys fk
+                CROSS APPLY (SELECT COUNT(*) AS ColumnCount FROM sys.foreign_key_columns x WHERE x.constraint_object_id = fk.object_id) k
                 JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id
                 JOIN sys.columns pc ON pc.object_id = fkc.parent_object_id AND pc.column_id = fkc.parent_column_id
                 WHERE fk.parent_object_id = OBJECT_ID(@table)
-                  AND (SELECT COUNT(*) FROM sys.foreign_key_columns x WHERE x.constraint_object_id = fk.object_id) = 1
+                ORDER BY k.ColumnCount, fk.name
                 """;
             var qualified = tableName.Contains('.') ? tableName : $"{schemaName}.{tableName}";
             command.Parameters.AddWithValue("@table", qualified);
             using var reader = command.ExecuteReader();
             while (reader.Read())
             {
-                references.TryAdd(reader.GetString(0), $"{reader.GetString(1)}.{reader.GetString(2)}");
+                var composite = reader.GetInt32(4) > 1;
+                references.TryAdd(reader.GetString(0), (
+                    $"{reader.GetString(1)}.{reader.GetString(2)}",
+                    composite ? reader.GetString(3) : null,
+                    composite && reader.GetInt32(5) == 1,
+                    reader.GetInt32(6)));
             }
             return references;
         }

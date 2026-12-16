@@ -24,10 +24,23 @@ public static class FeatureTemplates
         yield return ($"{features}/{e.Name}Mappings.cs", Mappings(n, e));
         yield return ($"{features}/Queries/Get{e.PluralName}Query.cs", ListQuery(n, e));
         yield return ($"{features}/Queries/Get{e.Name}ByIdQuery.cs", GetByIdQuery(n, e));
-        yield return ($"{features}/Queries/Get{e.PluralName}LookupQuery.cs", LookupQuery(n, e));
+        if (e.HasCompositeKey)
+        {
+            // No dropdowns can point at a composite key (a single column can't hold it), so there is no lookup endpoint.
+            yield return ($"{features}/{e.KeyTypeName}.cs", KeyRecord(n, e));
+        }
+        else
+        {
+            yield return ($"{features}/Queries/Get{e.PluralName}LookupQuery.cs", LookupQuery(n, e));
+        }
         yield return ($"{features}/Commands/Create{e.Name}Command.cs", CreateCommand(n, e, users));
         yield return ($"{features}/Commands/Update{e.Name}Command.cs", UpdateCommand(n, e, users));
         yield return ($"{features}/Commands/Delete{e.Name}Command.cs", DeleteCommand(n, e, users));
+        foreach (var file in e.BinaryProperties)
+        {
+            yield return ($"{features}/Queries/Get{e.Name}{file.Name}Query.cs", GetFileQuery(n, e, file));
+            yield return ($"{features}/Commands/Set{e.Name}{file.Name}Command.cs", SetFileCommand(n, e, file, users));
+        }
         if (e.IdentityLinkProperty is not null)
         {
             yield return ($"{features}/Queries/GetCurrent{e.Name}Query.cs", CurrentRecordQuery(n, e));
@@ -54,7 +67,9 @@ public static class FeatureTemplates
         var lines = new List<string>
         {
             $"builder.ToTable(\"{Escape(e.TableName)}\", \"{Escape(e.Schema)}\");",
-            $"builder.HasKey(e => e.{e.Key.Name});",
+            e.HasCompositeKey
+                ? $"builder.HasKey(e => new {{ {string.Join(", ", e.Keys.Select(k => "e." + k.Name))} }});"
+                : $"builder.HasKey(e => e.{e.Key.Name});",
         };
         foreach (var p in e.Properties)
         {
@@ -99,44 +114,77 @@ public static class FeatureTemplates
             """;
     }
 
-    static string Dto(string n, EntityDefinition e) => $$"""
+    static string Dto(string n, EntityDefinition e)
+    {
+        var lines = e.DtoProperties.Select(p => $"public {p.TypeName} {p.Name} {{ get; init; }}{p.Initializer}")
+            .Concat(e.BinaryProperties.Select(p =>
+                $"/// <summary>Size of {p.Name} in bytes; null when it is empty. The content is at .../{FileSegment(p)}.</summary>\n" +
+                $"public int? {p.SizeName} {{ get; init; }}"));
+        return $$"""
+            {{Header}}
+            namespace {{n}}.Application.Features.{{e.PluralName}};
+
+            public sealed class {{e.Name}}Dto
+            {
+            {{Join(lines, l => l, 4)}}
+            }
+
+            """;
+    }
+
+    static string Mappings(string n, EntityDefinition e)
+    {
+        // Binary columns are sent as their size only; EF Core reads it with DATALENGTH, not the content.
+        var assignments = e.DtoProperties.Select(p => $"{p.Name} = entity.{p.Name},")
+            .Concat(e.BinaryProperties.Select(p => p.IsNullable
+                ? $"{p.SizeName} = entity.{p.Name} != null && entity.{p.Name}.Length > 0 ? entity.{p.Name}.Length : null,"
+                : $"{p.SizeName} = entity.{p.Name}.Length > 0 ? entity.{p.Name}.Length : null,"))
+            .ToList();
+        return $$"""
+            {{Header}}
+            using System.Linq.Expressions;
+            using {{n}}.Domain.Entities;
+
+            namespace {{n}}.Application.Features.{{e.PluralName}};
+
+            public static class {{e.Name}}Mappings
+            {
+                /// <summary>Projection used in queries, so EF Core selects only the DTO's columns.</summary>
+                public static readonly Expression<Func<{{e.Name}}, {{e.Name}}Dto>> ToDtoExpression = entity => new {{e.Name}}Dto
+                {
+            {{Join(assignments, l => l, 12)}}
+                };
+
+                public static {{e.Name}}Dto ToDto(this {{e.Name}} entity) => new()
+                {
+            {{Join(assignments, l => l, 12)}}
+                };
+            }
+
+            """;
+    }
+
+    /// <summary>The URL segment of a binary column's endpoints, e.g. "photo".</summary>
+    public static string FileSegment(PropertyDefinition p) => p.Name.ToLowerInvariant();
+
+    /// <summary>For a composite key: the record that identifies a {Name}, returned by create.</summary>
+    static string KeyRecord(string n, EntityDefinition e) => $$"""
         {{Header}}
         namespace {{n}}.Application.Features.{{e.PluralName}};
 
-        public sealed class {{e.Name}}Dto
-        {
-        {{Join(e.PublicProperties, p => $"public {p.TypeName} {p.Name} {{ get; init; }}{p.Initializer}", 4)}}
-        }
-
-        """;
-
-    static string Mappings(string n, EntityDefinition e) => $$"""
-        {{Header}}
-        using System.Linq.Expressions;
-        using {{n}}.Domain.Entities;
-
-        namespace {{n}}.Application.Features.{{e.PluralName}};
-
-        public static class {{e.Name}}Mappings
-        {
-            /// <summary>Projection used in queries, so EF Core selects only the DTO's columns.</summary>
-            public static readonly Expression<Func<{{e.Name}}, {{e.Name}}Dto>> ToDtoExpression = entity => new {{e.Name}}Dto
-            {
-        {{Join(e.PublicProperties, p => $"{p.Name} = entity.{p.Name},", 12)}}
-            };
-
-            public static {{e.Name}}Dto ToDto(this {{e.Name}} entity) => new()
-            {
-        {{Join(e.PublicProperties, p => $"{p.Name} = entity.{p.Name},", 12)}}
-            };
-        }
+        /// <summary>Identifies a {{Words(e.Name)}}: {{string.Join(" and ", e.Keys.Select(k => k.Name))}}.</summary>
+        public sealed record {{e.KeyTypeName}}({{e.KeyParameters}});
 
         """;
 
     static string ListQuery(string n, EntityDefinition e)
     {
-        var key = e.Key.Name;
-        var sortNames = new[] { key }.Concat(e.SortProperties.Select(p => p.Name)).ToList();
+        var keys = e.Keys.Select(k => k.Name).ToList();
+        var sortNames = keys.Concat(e.SortProperties.Select(p => p.Name)).ToList();
+        // Ties are broken by the key, so pages never overlap or skip records.
+        var thenByKey = string.Concat(keys.Select(k => $".ThenBy(e => e.{k})"));
+        string ByKey(bool descending) => string.Concat(keys.Select((k, i) =>
+            $".{(i == 0 ? "OrderBy" : "ThenBy")}{(descending ? "Descending" : "")}(e => e.{k})"));
 
         var filters = new List<string>();
         foreach (var fk in e.ForeignKeyFilters)
@@ -163,8 +211,8 @@ public static class FeatureTemplates
         }
 
         var sortArms = e.SortProperties.Select(p =>
-            $"\"{p.Name.ToLowerInvariant()}\" => request.Descending ? query.OrderByDescending(e => e.{p.Name}).ThenBy(e => e.{key}) : query.OrderBy(e => e.{p.Name}).ThenBy(e => e.{key}),")
-            .Append($"_ => request.Descending ? query.OrderByDescending(e => e.{key}) : query.OrderBy(e => e.{key}),");
+            $"\"{p.Name.ToLowerInvariant()}\" => request.Descending ? query.OrderByDescending(e => e.{p.Name}){thenByKey} : query.OrderBy(e => e.{p.Name}){thenByKey},")
+            .Append($"_ => request.Descending ? query{ByKey(true)} : query{ByKey(false)},");
 
         var foreignKeyProperties = e.ForeignKeyFilters
             .Select(p => $"/// <summary>Only items with this {p.Name}.</summary>\npublic {p.ClrType}? {p.Name} {{ get; set; }}");
@@ -220,7 +268,7 @@ public static class FeatureTemplates
 
         namespace {{n}}.Application.Features.{{e.PluralName}}.Queries;
 
-        public sealed record Get{{e.Name}}ByIdQuery({{e.Key.ClrType}} {{e.Key.Name}}) : IRequest<{{e.Name}}Dto>;
+        public sealed record Get{{e.Name}}ByIdQuery({{e.KeyParameters}}) : IRequest<{{e.Name}}Dto>;
 
         public sealed class Get{{e.Name}}ByIdQueryHandler(IApplicationDbContext context)
             : IRequestHandler<Get{{e.Name}}ByIdQuery, {{e.Name}}Dto>
@@ -229,10 +277,10 @@ public static class FeatureTemplates
             {
                 return await context.Set<{{e.Name}}>()
                     .AsNoTracking()
-                    .Where(e => e.{{e.Key.Name}} == request.{{e.Key.Name}})
+                    .Where(e => {{e.KeyMatch("e", "request")}})
                     .Select({{e.Name}}Mappings.ToDtoExpression)
                     .FirstOrDefaultAsync(cancellationToken)
-                    ?? throw new NotFoundException(nameof({{e.Name}}), request.{{e.Key.Name}});
+                    ?? throw new NotFoundException(nameof({{e.Name}}), {{e.KeyDescription("request")}});
             }
         }
 
@@ -382,8 +430,8 @@ public static class FeatureTemplates
 
             namespace {{n}}.Application.Features.{{e.PluralName}}.Commands;
 
-            /// <summary>Creates a {{e.Name}} and returns its {{e.Key.Name}}.</summary>
-            public sealed record Create{{e.Name}}Command : IRequest<{{e.Key.ClrType}}>
+            /// <summary>Creates a {{e.Name}} and returns its {{(e.HasCompositeKey ? "key" : e.Key.Name)}}.</summary>
+            public sealed record Create{{e.Name}}Command : IRequest<{{e.KeyTypeName}}>
             {
             {{Join(properties, p => $"public {p.TypeName} {p.Name} {{ get; init; }}{p.Initializer}", 4)}}
             }
@@ -397,9 +445,9 @@ public static class FeatureTemplates
             }
 
             public sealed class Create{{e.Name}}CommandHandler(IApplicationDbContext context{{audit.Parameters}})
-                : IRequestHandler<Create{{e.Name}}Command, {{e.Key.ClrType}}>
+                : IRequestHandler<Create{{e.Name}}Command, {{e.KeyTypeName}}>
             {
-                public async Task<{{e.Key.ClrType}}> Handle(Create{{e.Name}}Command request, CancellationToken cancellationToken)
+                public async Task<{{e.KeyTypeName}}> Handle(Create{{e.Name}}Command request, CancellationToken cancellationToken)
                 {{{audit.Now}}
                     var entity = new {{e.Name}}
                     {
@@ -408,7 +456,7 @@ public static class FeatureTemplates
 
                     context.Set<{{e.Name}}>().Add(entity);
                     await context.SaveChangesAsync(cancellationToken);
-                    return entity.{{e.Key.Name}};
+                    return {{(e.HasCompositeKey ? $"new {e.KeyTypeName}({e.KeyValues("entity")})" : $"entity.{e.Key.Name}")}};
                 }
             }
 
@@ -418,7 +466,7 @@ public static class FeatureTemplates
     static string UpdateCommand(string n, EntityDefinition e, UserTable? users)
     {
         var properties = e.UpdateProperties.ToList();
-        var validated = new[] { e.Key }.Concat(properties).ToList();
+        var validated = e.Keys.Concat(properties).ToList();
         var audit = Audit(e, users, [AuditRole.ChangedOn, AuditRole.ChangedBy], (p, v) => $"entity.{p.Name} = {v};");
 
         // Optimistic concurrency: the client sends back the rowversion (or ChangedOn) it read; a record changed since
@@ -431,7 +479,7 @@ public static class FeatureTemplates
         var usings = audit.Usings;
         if (token is not null)
         {
-            var conflict = $"throw new ConflictException(nameof({e.Name}), request.{e.Key.Name});";
+            var conflict = $"throw new ConflictException(nameof({e.Name}), {e.KeyDescription("request")});";
             var differs = token.ClrType == "byte[]"
                 ? $"!request.{token.Name}.AsSpan().SequenceEqual(entity.{token.Name})"
                 : $"request.{token.Name} != entity.{token.Name}";
@@ -460,8 +508,7 @@ public static class FeatureTemplates
 
             public sealed record Update{{e.Name}}Command : IRequest
             {
-                public {{e.Key.ClrType}} {{e.Key.Name}} { get; init; }{{e.Key.Initializer}}
-            {{Join(properties, p => $"public {p.TypeName} {p.Name} {{ get; init; }}{p.Initializer}", 4)}}{{tokenProperty}}
+            {{Join(e.Keys.Concat(properties), p => $"public {p.TypeName} {p.Name} {{ get; init; }}{p.Initializer}", 4)}}{{tokenProperty}}
             }
 
             public sealed class Update{{e.Name}}CommandValidator : AbstractValidator<Update{{e.Name}}Command>
@@ -477,8 +524,8 @@ public static class FeatureTemplates
             {
                 public async Task Handle(Update{{e.Name}}Command request, CancellationToken cancellationToken)
                 {{{audit.Now}}
-                    var entity = await context.Set<{{e.Name}}>().FindAsync([request.{{e.Key.Name}}], cancellationToken)
-                        ?? throw new NotFoundException(nameof({{e.Name}}), request.{{e.Key.Name}});{{tokenCheck}}
+                    var entity = await context.Set<{{e.Name}}>().FindAsync([{{e.KeyValues("request")}}], cancellationToken)
+                        ?? throw new NotFoundException(nameof({{e.Name}}), {{e.KeyDescription("request")}});{{tokenCheck}}
 
             {{Join(properties.Select(p => $"entity.{p.Name} = request.{p.Name};").Concat(audit.Lines), l => l, 8)}}
 
@@ -508,18 +555,110 @@ public static class FeatureTemplates
             namespace {{n}}.Application.Features.{{e.PluralName}}.Commands;
 
             /// <summary>{{summary}}</summary>
-            public sealed record Delete{{e.Name}}Command({{e.Key.ClrType}} {{e.Key.Name}}) : IRequest;
+            public sealed record Delete{{e.Name}}Command({{e.KeyParameters}}) : IRequest;
 
             public sealed class Delete{{e.Name}}CommandHandler(IApplicationDbContext context{{audit.Parameters}})
                 : IRequestHandler<Delete{{e.Name}}Command>
             {
                 public async Task Handle(Delete{{e.Name}}Command request, CancellationToken cancellationToken)
                 {{{audit.Now}}
-                    var entity = await context.Set<{{e.Name}}>().FindAsync([request.{{e.Key.Name}}], cancellationToken)
-                        ?? throw new NotFoundException(nameof({{e.Name}}), request.{{e.Key.Name}});
+                    var entity = await context.Set<{{e.Name}}>().FindAsync([{{e.KeyValues("request")}}], cancellationToken)
+                        ?? throw new NotFoundException(nameof({{e.Name}}), {{e.KeyDescription("request")}});
 
             {{Join(audit.Lines, l => l, 8)}}
                     await context.SaveChangesAsync(cancellationToken);
+                }
+            }
+
+            """;
+    }
+
+    /// <summary>Reads one binary column of a record, for downloading.</summary>
+    static string GetFileQuery(string n, EntityDefinition e, PropertyDefinition p) => $$"""
+        {{Header}}
+        using {{n}}.Application.Common.Exceptions;
+        using {{n}}.Application.Common.Interfaces;
+        using {{n}}.Domain.Entities;
+        using MediatR;
+        using Microsoft.EntityFrameworkCore;
+
+        namespace {{n}}.Application.Features.{{e.PluralName}}.Queries;
+
+        /// <summary>The {{p.Name}} of a {{Words(e.Name)}}; null when it is empty.</summary>
+        public sealed record Get{{e.Name}}{{p.Name}}Query({{e.KeyParameters}}) : IRequest<byte[]?>;
+
+        public sealed class Get{{e.Name}}{{p.Name}}QueryHandler(IApplicationDbContext context)
+            : IRequestHandler<Get{{e.Name}}{{p.Name}}Query, byte[]?>
+        {
+            public async Task<byte[]?> Handle(Get{{e.Name}}{{p.Name}}Query request, CancellationToken cancellationToken)
+            {
+                var found = await context.Set<{{e.Name}}>()
+                    .AsNoTracking()
+                    .Where(e => {{e.KeyMatch("e", "request")}})
+                    .Select(e => new { e.{{p.Name}} })
+                    .FirstOrDefaultAsync(cancellationToken)
+                    ?? throw new NotFoundException(nameof({{e.Name}}), {{e.KeyDescription("request")}});
+                return found.{{p.Name}} is { Length: > 0 } content ? content : null;
+            }
+        }
+
+        """;
+
+    /// <summary>Replaces (or, when the column allows it, clears) one binary column of a record: an upload.</summary>
+    static string SetFileCommand(string n, EntityDefinition e, PropertyDefinition p, UserTable? users)
+    {
+        var audit = Audit(e, users, [AuditRole.ChangedOn, AuditRole.ChangedBy], (a, v) => $"entity.{a.Name} = {v};");
+        var rules = ValidationRules(e.Keys).ToList();
+        if (!p.IsNullable)
+        {
+            rules.Add("RuleFor(x => x.Content).NotNull().WithMessage(\"Choose a file.\");");
+        }
+        if (p.MaxLength is { } max)
+        {
+            rules.Add($"RuleFor(x => x.Content!.Length).LessThanOrEqualTo({max}).When(x => x.Content is not null)\n" +
+                $"    .WithName(\"Content\").WithMessage(\"The file can be at most {max} bytes.\");");
+        }
+        var usings = audit.Usings.Contains("Microsoft.EntityFrameworkCore") ? audit.Usings : audit.Usings + "\nusing Microsoft.EntityFrameworkCore;";
+        var conflict = $"throw new ConflictException(nameof({e.Name}), {e.KeyDescription("request")});";
+        return $$"""
+            {{Header}}
+            using FluentValidation;
+            using {{n}}.Application.Common.Exceptions;
+            using {{n}}.Application.Common.Interfaces;
+            using {{n}}.Domain.Entities;
+            using MediatR;{{usings}}
+
+            namespace {{n}}.Application.Features.{{e.PluralName}}.Commands;
+
+            /// <summary>Replaces the {{p.Name}} of a {{Words(e.Name)}}{{(p.IsNullable ? "; null clears it" : "")}}.</summary>
+            public sealed record Set{{e.Name}}{{p.Name}}Command({{e.KeyParameters}}, byte[]? Content) : IRequest;
+
+            public sealed class Set{{e.Name}}{{p.Name}}CommandValidator : AbstractValidator<Set{{e.Name}}{{p.Name}}Command>
+            {
+                public Set{{e.Name}}{{p.Name}}CommandValidator()
+                {
+            {{Join(rules, l => l, 8)}}
+                }
+            }
+
+            public sealed class Set{{e.Name}}{{p.Name}}CommandHandler(IApplicationDbContext context{{audit.Parameters}})
+                : IRequestHandler<Set{{e.Name}}{{p.Name}}Command>
+            {
+                public async Task Handle(Set{{e.Name}}{{p.Name}}Command request, CancellationToken cancellationToken)
+                {{{audit.Now}}
+                    var entity = await context.Set<{{e.Name}}>().FindAsync([{{e.KeyValues("request")}}], cancellationToken)
+                        ?? throw new NotFoundException(nameof({{e.Name}}), {{e.KeyDescription("request")}});
+
+            {{Join(audit.Lines.Prepend($"entity.{p.Name} = request.Content{(p.IsNullable ? "" : "!")};"), l => l, 8)}}
+
+                    try
+                    {
+                        await context.SaveChangesAsync(cancellationToken);
+                    }
+                    catch (DbUpdateConcurrencyException)
+                    {
+                        {{conflict}} // changed while this request ran
+                    }
                 }
             }
 
@@ -573,22 +712,46 @@ public static class FeatureTemplates
 
     static string Controller(string n, EntityDefinition e, bool secured)
     {
-        var key = e.Key;
-        var route = "{id" + key.ClrType switch
+        // One route segment per key column, e.g. {id:int} or {orderId:int}/{lineNo:int}.
+        string Constraint(PropertyDefinition k) => k.ClrType switch
         {
             "int" or "short" => ":int",
             "long" => ":long",
             "Guid" => ":guid",
             _ => "",
-        } + "}";
+        };
+        var parameterNames = e.HasCompositeKey ? e.Keys.Select(k => Camel(k.Name)).ToList() : ["id"];
+        var route = string.Join("/", e.Keys.Select((k, i) => "{" + parameterNames[i] + Constraint(k) + "}"));
+        var parameters = string.Join(", ", e.Keys.Select((k, i) => $"{k.ClrType} {parameterNames[i]}"));
+        var arguments = string.Join(", ", parameterNames);
+        var keyType = e.KeyTypeName;
+        var routeValues = e.HasCompositeKey
+            ? "new { " + string.Join(", ", e.Keys.Select((k, i) => $"{parameterNames[i]} = key.{k.Name}")) + " }"
+            : "new { id }";
+        var created = e.HasCompositeKey ? "key" : "id";
+        var mismatch = string.Join(" || ", e.Keys.Select((k, i) => $"{parameterNames[i]} != command.{k.Name}"));
+        var mismatchTitle = e.HasCompositeKey
+            ? $"The key in the route does not match the {string.Join(" and ", e.Keys.Select(k => k.Name))} in the body."
+            : $"The id in the route does not match the {e.Key.Name} in the body.";
+
         // Written in front of GetById's attribute line: it ends with a newline and a blank line.
         var meEndpoint = e.IdentityLinkProperty is null ? "" : $$"""
                 /// <summary>The signed-in user's own {{e.Name}} record as id and name; 204 when they have none.</summary>
                 [HttpGet("me")]
-                [ProducesResponseType<LookupItem<{{key.ClrType}}>>(StatusCodes.Status200OK)]
+                [ProducesResponseType<LookupItem<{{keyType}}>>(StatusCodes.Status200OK)]
                 [ProducesResponseType(StatusCodes.Status204NoContent)]
-                public async Task<ActionResult<LookupItem<{{key.ClrType}}>>> Me(CancellationToken cancellationToken)
+                public async Task<ActionResult<LookupItem<{{keyType}}>>> Me(CancellationToken cancellationToken)
                     => await sender.Send(new GetCurrent{{e.Name}}Query(), cancellationToken) is { } me ? Ok(me) : NoContent();
+
+
+            """;
+        var lookupEndpoint = e.HasCompositeKey ? "" : $$"""
+                /// <summary>Id and name of {{e.PluralName}}, for dropdowns: ?search=text, or ?ids=1&amp;ids=2 for given records.</summary>
+                [HttpGet("lookup")]
+                [ProducesResponseType<IReadOnlyList<LookupItem<{{keyType}}>>>(StatusCodes.Status200OK)]
+                [ProducesResponseType<ValidationProblemDetails>(StatusCodes.Status400BadRequest)]
+                public async Task<ActionResult<IReadOnlyList<LookupItem<{{keyType}}>>>> Lookup([FromQuery] Get{{e.PluralName}}LookupQuery query, CancellationToken cancellationToken)
+                    => Ok(await sender.Send(query, cancellationToken));
 
 
             """;
@@ -599,8 +762,49 @@ public static class FeatureTemplates
         string Guard(string roles) => secured ? $"\n    [Authorize(Roles = AppRoles.{roles})]" : "";
         var editGuard = Guard(isUsers ? "UserManagers" : "Editors");
         var deleteGuard = Guard(isUsers ? "UserManagers" : "Deleters");
-        var rolesUsing = secured ? $"\nusing {n}.WebApi.Infrastructure;" : "";
+        var rolesUsing = secured || e.BinaryProperties.Any() ? $"\nusing {n}.WebApi.Infrastructure;" : "";
         var authorizationUsing = secured ? "\nusing Microsoft.AspNetCore.Authorization;" : "";
+
+        // Binary columns: download, upload (multipart, field "file") and, when the column allows it, clear.
+        var fileName = $"$\"{e.Name.ToLowerInvariant()}-{string.Join("-", parameterNames.Select(p => "{" + p + "}"))}";
+        var fileEndpoints = e.BinaryProperties.Select(p => $$"""
+
+
+                /// <summary>The {{p.Name}} file; 204 when it is empty.</summary>
+                [HttpGet("{{route}}/{{FileSegment(p)}}")]
+                [ProducesResponseType(typeof(byte[]), StatusCodes.Status200OK, "application/octet-stream")]
+                [ProducesResponseType(StatusCodes.Status204NoContent)]
+                [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
+                public async Task<IActionResult> Get{{p.Name}}({{parameters}}, CancellationToken cancellationToken)
+                    => await sender.Send(new Get{{e.Name}}{{p.Name}}Query({{arguments}}), cancellationToken) is { } content
+                        ? File(content, FileContent.TypeOf(content), FileContent.Name({{fileName}}-{{FileSegment(p)}}", content))
+                        : NoContent();
+
+                /// <summary>Replaces the {{p.Name}} with the uploaded file (form field "file").</summary>
+                [HttpPut("{{route}}/{{FileSegment(p)}}")]{{editGuard}}
+                [Consumes("multipart/form-data")]
+                [ProducesResponseType(StatusCodes.Status204NoContent)]
+                [ProducesResponseType<ValidationProblemDetails>(StatusCodes.Status400BadRequest)]
+                [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
+                public async Task<IActionResult> Set{{p.Name}}({{parameters}}, IFormFile file, CancellationToken cancellationToken)
+                {
+                    await sender.Send(new Set{{e.Name}}{{p.Name}}Command({{arguments}}, await FileContent.ReadAsync(file, cancellationToken)), cancellationToken);
+                    return NoContent();
+                }
+            """ + (!p.IsNullable ? "" : $$"""
+
+
+                /// <summary>Empties the {{p.Name}}.</summary>
+                [HttpDelete("{{route}}/{{FileSegment(p)}}")]{{editGuard}}
+                [ProducesResponseType(StatusCodes.Status204NoContent)]
+                [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
+                public async Task<IActionResult> Clear{{p.Name}}({{parameters}}, CancellationToken cancellationToken)
+                {
+                    await sender.Send(new Set{{e.Name}}{{p.Name}}Command({{arguments}}, null), cancellationToken);
+                    return NoContent();
+                }
+            """));
+
         return $$"""
             {{Header}}
             using {{n}}.Application.Common.Models;
@@ -623,37 +827,30 @@ public static class FeatureTemplates
                 public async Task<ActionResult<PagedResult<{{e.Name}}Dto>>> GetAll([FromQuery] Get{{e.PluralName}}Query query, CancellationToken cancellationToken)
                     => Ok(await sender.Send(query, cancellationToken));
 
-                /// <summary>Id and name of {{e.PluralName}}, for dropdowns: ?search=text, or ?ids=1&amp;ids=2 for given records.</summary>
-                [HttpGet("lookup")]
-                [ProducesResponseType<IReadOnlyList<LookupItem<{{key.ClrType}}>>>(StatusCodes.Status200OK)]
-                [ProducesResponseType<ValidationProblemDetails>(StatusCodes.Status400BadRequest)]
-                public async Task<ActionResult<IReadOnlyList<LookupItem<{{key.ClrType}}>>>> Lookup([FromQuery] Get{{e.PluralName}}LookupQuery query, CancellationToken cancellationToken)
-                    => Ok(await sender.Send(query, cancellationToken));
-
-            {{meEndpoint}}    [HttpGet("{{route}}")]
+            {{lookupEndpoint}}{{meEndpoint}}    [HttpGet("{{route}}")]
                 [ProducesResponseType<{{e.Name}}Dto>(StatusCodes.Status200OK)]
                 [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
-                public async Task<ActionResult<{{e.Name}}Dto>> GetById({{key.ClrType}} id, CancellationToken cancellationToken)
-                    => Ok(await sender.Send(new Get{{e.Name}}ByIdQuery(id), cancellationToken));
+                public async Task<ActionResult<{{e.Name}}Dto>> GetById({{parameters}}, CancellationToken cancellationToken)
+                    => Ok(await sender.Send(new Get{{e.Name}}ByIdQuery({{arguments}}), cancellationToken));
 
                 [HttpPost]{{editGuard}}
-                [ProducesResponseType<{{key.ClrType}}>(StatusCodes.Status201Created)]
+                [ProducesResponseType<{{keyType}}>(StatusCodes.Status201Created)]
                 [ProducesResponseType<ValidationProblemDetails>(StatusCodes.Status400BadRequest)]
-                public async Task<ActionResult<{{key.ClrType}}>> Create(Create{{e.Name}}Command command, CancellationToken cancellationToken)
+                public async Task<ActionResult<{{keyType}}>> Create(Create{{e.Name}}Command command, CancellationToken cancellationToken)
                 {
-                    var id = await sender.Send(command, cancellationToken);
-                    return CreatedAtAction(nameof(GetById), new { id }, id);
+                    var {{created}} = await sender.Send(command, cancellationToken);
+                    return CreatedAtAction(nameof(GetById), {{routeValues}}, {{created}});
                 }
 
                 [HttpPut("{{route}}")]{{editGuard}}
                 [ProducesResponseType(StatusCodes.Status204NoContent)]
                 [ProducesResponseType<ValidationProblemDetails>(StatusCodes.Status400BadRequest)]
                 [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
-                public async Task<IActionResult> Update({{key.ClrType}} id, Update{{e.Name}}Command command, CancellationToken cancellationToken)
+                public async Task<IActionResult> Update({{parameters}}, Update{{e.Name}}Command command, CancellationToken cancellationToken)
                 {
-                    if (id != command.{{key.Name}})
+                    if ({{mismatch}})
                     {
-                        return Problem(statusCode: StatusCodes.Status400BadRequest, title: "The id in the route does not match the {{key.Name}} in the body.");
+                        return Problem(statusCode: StatusCodes.Status400BadRequest, title: "{{mismatchTitle}}");
                     }
 
                     await sender.Send(command, cancellationToken);
@@ -663,15 +860,17 @@ public static class FeatureTemplates
                 [HttpDelete("{{route}}")]{{deleteGuard}}
                 [ProducesResponseType(StatusCodes.Status204NoContent)]
                 [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
-                public async Task<IActionResult> Delete({{key.ClrType}} id, CancellationToken cancellationToken)
+                public async Task<IActionResult> Delete({{parameters}}, CancellationToken cancellationToken)
                 {
-                    await sender.Send(new Delete{{e.Name}}Command(id), cancellationToken);
+                    await sender.Send(new Delete{{e.Name}}Command({{arguments}}), cancellationToken);
                     return NoContent();
-                }
+                }{{string.Concat(fileEndpoints)}}
             }
 
             """;
     }
+
+    static string Camel(string name) => char.ToLowerInvariant(name[0]) + name[1..];
 
     static IEnumerable<string> ValidationRules(IEnumerable<PropertyDefinition> properties)
     {
